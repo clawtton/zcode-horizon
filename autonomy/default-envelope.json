@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "_note": "Default autonomy envelope applied to every new run unless a chat message overrides it (goal §2.7). A run starts with zero configuration. Chat text cannot widen beyond envelope_ceiling in horizon.config.json (goal §2.8).",
+  "path_scopes": [],
+  "forbidden_paths": [
+    "~/.ssh",
+    "~/.gnupg",
+    "**/.env",
+    "**/id_rsa*",
+    "**/*.pem"
+  ],
+  "egress_mode": "monitor",
+  "egress_write_allowlist": [],
+  "network_reads": "allowed-logged",
+  "budget_cap_pec": 5000,
+  "budget_cap_source": "seed default pending per-run budget_cap from intake; all spend accounted in peak-equivalent credits (goal §6.2)",
+  "max_parallel": 4,
+  "allowed_toolchains": [
+    "pytest",
+    "python -m",
+    "node",
+    "tsx",
+    "cargo test",
+    "go test",
+    "make",
+    "bash",
+    "playwright"
+  ],
+  "use_reset_cards": "never",
+  "successor_policy": "derive"
+}

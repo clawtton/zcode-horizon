@@ -1,0 +1,39 @@
+{
+  "note": "Shared snapshot-record fixtures for workspace_snapshot_diff parity. Records use the upstream tuple shapes: file=[type, mode, size, mtime_ns, digest], dir=[type, mode, mtime_ns], symlink=[type, mode, mtime_ns, target], other=[type, mode, size, mtime_ns].",
+  "cases": [
+    { "name": "no_changes", "before": { "records": { "a.txt": ["file", 33188, 5, 1000, "digest-a"], "sub": ["dir", 16877, 1000] } }, "after": { "records": { "a.txt": ["file", 33188, 5, 1000, "digest-a"], "sub": ["dir", 16877, 1000] } } },
+    {
+      "name": "all_mutation_kinds",
+      "before": {
+        "records": {
+          "a.txt": ["file", 33188, 5, 1000, "digest-a"],
+          "b.txt": ["file", 33188, 7, 1000, "digest-b"],
+          "gone.txt": ["file", 33188, 3, 1000, "digest-g"],
+          "sub": ["dir", 16877, 1000],
+          "link": ["symlink", 41471, 1000, "a.txt"],
+          "pipe": ["other", 4504, 0, 1000]
+        }
+      },
+      "after": {
+        "records": {
+          "a.txt": ["file", 33188, 9, 2000, "digest-a2"],
+          "b.txt": ["dir", 16877, 1000],
+          "new.txt": ["file", 33188, 4, 2000, "digest-n"],
+          "sub": ["dir", 16877, 1000],
+          "link": ["file", 33188, 6, 2000, "digest-l"],
+          "pipe": ["other", 4504, 0, 1000]
+        }
+      }
+    },
+    {
+      "name": "with_snapshot_errors",
+      "before": { "records": { "a.txt": ["file", 33188, 5, 1000, "digest-a"] }, "errors": ["/w/locked: EACCES"] },
+      "after": { "records": { "a.txt": ["file", 33188, 5, 1000, "digest-a"], "b.txt": ["file", 33188, 2, 1000, "digest-b"] }, "errors": ["/w/volatile: ESTALE"] }
+    },
+    {
+      "name": "empty_snapshots",
+      "before": { "records": {} },
+      "after": { "records": {} }
+    }
+  ]
+}

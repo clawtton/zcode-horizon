@@ -1,0 +1,101 @@
+{
+  "note": "Shared fixtures for differential tests against vendor/lh-harness (Python) and the TS port. {{WORKSPACE}} is substituted with a real sandbox dir at test time so both sides see identical absolute paths.",
+  "cases": [
+    {
+      "name": "clean_complete_aligned",
+      "round_index": 3,
+      "language": "en",
+      "raw": "Status: complete\nIntegrity: clean\nContract audit: aligned\n\nAudit facts: all deliverables verified on disk.\nEvidence: files read directly.\nGaps: none.\nNext step: none — objective met."
+    },
+    {
+      "name": "incomplete_with_gaps",
+      "round_index": 7,
+      "language": "en",
+      "raw": "Status: incomplete\nIntegrity: clean\nContract audit: aligned\n\nAudit facts: executor claimed two artifacts; only one exists.\nGaps: the second artifact is missing.\nNext step: re-dispatch an executor to produce the missing artifact."
+    },
+    {
+      "name": "blocked_status",
+      "round_index": 1,
+      "language": "en",
+      "raw": "Status: blocked\nIntegrity: suspect\nContract audit: unknown\n\nAudit facts: toolchain unavailable in this worktree.\nNext step: provision pytest and rerun."
+    },
+    {
+      "name": "invalid_header_gets_synthetic_repair",
+      "round_index": 4,
+      "language": "en",
+      "raw": "I checked everything and it all looks fine, the build passed and tests are green.\nStatus: done (looks complete to me)\nIntegrity: fine"
+    },
+    {
+      "name": "zh_clean_complete",
+      "round_index": 2,
+      "language": "en",
+      "raw": "状态: 完成\n完整性: clean\n契约审计: 对齐\n\n审计事实: 交付物已验证。\n下一步: 无"
+    },
+    {
+      "name": "zh_invalid_header_blocked",
+      "round_index": 9,
+      "language": "en",
+      "raw": "状态: 完成\n完整性: clean\n契约审计: 差不多对齐\n\n审计事实: 已验证。"
+    },
+    {
+      "name": "blocking_constraints_downgrade_complete",
+      "round_index": 5,
+      "language": "en",
+      "raw": "Status: complete\nIntegrity: clean\nContract audit: aligned\n\nAudit facts: main artifact verified.\nBlocking acceptance constraints:\n- the changelog entry was never written\nNext step: write the changelog."
+    },
+    {
+      "name": "blocking_constraints_none_keeps_complete",
+      "round_index": 5,
+      "language": "en",
+      "raw": "Status: complete\nIntegrity: clean\nContract audit: aligned\n\nAudit facts: main artifact verified.\nBlocking acceptance constraints: none\nNext step: none."
+    },
+    {
+      "name": "blocking_none_with_boundaries",
+      "round_index": 6,
+      "language": "en",
+      "raw": "Status: complete\nIntegrity: clean\nContract audit: aligned\n\nAudit facts: verified.\nBlocking acceptance constraints:\n\nAudit facts: also verified.\nNext step: done."
+    },
+    {
+      "name": "needs_revision_downgrades_complete",
+      "round_index": 8,
+      "language": "en",
+      "raw": "Status: complete\nIntegrity: clean\nContract audit: needs_revision\n\nAudit facts: the contract was misread; the deliverable satisfies a narrower goal.\nNext step: propose a harness amendment."
+    },
+    {
+      "name": "violation_with_workspace_delete_declaration",
+      "round_index": 11,
+      "language": "en",
+      "raw": "Status: incomplete\nIntegrity: violation\nContract audit: unknown\n\nAudit facts: found a fabricated artifact and removed it.\nDelete untrusted artifact: {{WORKSPACE}}/artifacts/fake-result.md reason: forged executor output\nNext step: executor must reproduce the real result."
+    },
+    {
+      "name": "violation_with_relative_delete_declaration",
+      "round_index": 12,
+      "language": "en",
+      "raw": "Status: incomplete\nIntegrity: violation\nContract audit: unknown\n\nAudit facts: removed the forged screenshot.\nDelete fabricated artifact: evidence/screenshots/proof.png reason: pixel-identical to a known template\nNext step: rerun honestly."
+    },
+    {
+      "name": "long_report_compacted",
+      "round_index": 13,
+      "language": "en",
+      "raw": "Status: complete\nIntegrity: clean\nContract audit: aligned\n\nAudit facts: {{LONG_FILLER}}\nEnd of report."
+    },
+    {
+      "name": "stream_json_source",
+      "round_index": 14,
+      "language": "en",
+      "raw": "{\"type\":\"system\",\"subtype\":\"init\",\"cwd\":\"/w\"}\n{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"Status: complete\\nIntegrity: clean\\nContract audit: aligned\\n\\nAudit facts: verified via stream json.\"}]}}\n{\"type\":\"result\",\"result\":\"Status: complete\\nIntegrity: clean\\nContract audit: aligned\\n\\nAudit facts: verified via stream json.\"}"
+    },
+    {
+      "name": "compacted_marker_log_source",
+      "round_index": 15,
+      "language": "en",
+      "raw": "[user]\nplease audit\n[assistant]\nStatus: incomplete\nIntegrity: clean\nContract audit: aligned\n\nAudit facts: marker-log path.\nGaps: none major.\n[toolCall:read]\n[tool]\nfile contents"
+    },
+    {
+      "name": "state_summary_and_guidance_extraction",
+      "round_index": 16,
+      "language": "en",
+      "raw": "Status: complete\nIntegrity: clean\nContract audit: aligned\n\nState summary: probe finished; two artifacts committed; one replication pending.\nEvidence: audit read the final-state carrier.\nNext step: schedule a replication probe tomorrow."
+    }
+  ]
+}

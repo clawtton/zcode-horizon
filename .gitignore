@@ -1,0 +1,13 @@
+node_modules/
+dist/
+runs/
+secrets/
+*.log
+.DS_Store
+research/
+test-results/
+playwright-report/
+blob-report/
+research/
+autonomy/autonomy.md
+autonomy/escalations.jsonl

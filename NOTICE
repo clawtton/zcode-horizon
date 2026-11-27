@@ -1,0 +1,15 @@
+zcode-horizon
+Copyright (c) 2026 zcode-horizon contributors
+
+This product includes portions derived from LongHorizon-Harness
+(https://github.com/AMAP-ML/LongHorizon-Harness), pinned at commit
+634030370a9d41ac1c1c6ea7c07bc96ca1d24462 (2026-11-11, v0.1.8 line),
+licensed under the MIT License ("Copyright (c) 2026 LongHorizon-Harness
+contributors"). The unmodified vendored subset and its license text live in
+vendor/lh-harness/ (see vendor/lh-harness/UPSTREAM.md for the file list).
+
+TypeScript files that port upstream logic carry the header
+`// Portions derived from LongHorizon-Harness (MIT), <upstream path> @ 6340303; see NOTICE.`
+
+The Manage-Execute-Audit architecture implemented here follows the harness
+described in arXiv:2608.01964 (LongHorizon-Harness).

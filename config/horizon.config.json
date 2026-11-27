@@ -1,0 +1,172 @@
+{
+  "version": 1,
+  "_note": "Every threshold lives here, not in code (goal-v3 \u00a71). Sources are cited in 'threshold_sources' beside each named value. 'upstream' = vendor/lh-harness @ 6340303. 'paper' = arXiv:2608.01964. 'goal' = goal-v3.md.",
+  "chat": {
+    "bot_min_interval_s": 60,
+    "max_questions_per_reply": 3,
+    "ack_deadline_ms": 10000
+  },
+  "allowed_senders": [
+    "long-zcoder-bot",
+    "josh"
+  ],
+  "secrets": {
+    "hmac_secret_file": "secrets/hmac.key",
+    "zcode_credential_secret_file": null
+  },
+  "intake": {
+    "expansion_model": "glm-5.4",
+    "repair_calls": 1
+  },
+  "amendments": {
+    "amend_cooloff_min": 60,
+    "amend_ratify_results": 5
+  },
+  "envelope": {
+    "path_scopes": [],
+    "forbidden_paths": [
+      "~/.ssh",
+      "~/.gnupg"
+    ],
+    "envelope_ceiling": {
+      "path_scopes_max": 8
+    },
+    "egress_mode": "monitor",
+    "egress_write_allowlist": [],
+    "use_reset_cards": "never"
+  },
+  "runs": {
+    "successor_policy": "derive",
+    "max_successor_depth": 2
+  },
+  "abandon": {
+    "abandon_zero_yield_cycles": 8,
+    "abandon_spend_fraction": 0.4
+  },
+  "mea": {
+    "primary_model": "glm-5.4",
+    "secondary_model": "glm-5.3",
+    "adjudicator_model": "other",
+    "executor_budget_s": 1800,
+    "director_budget_s": 300,
+    "adjudicator_budget_s": 300,
+    "max_rounds_per_subgoal": 25,
+    "prompt_pack": {
+      "role_verified_context_chars": 60000,
+      "role_history_chars": 100000,
+      "auditor_output_chars": 24000,
+      "audit_report_compact_chars": 2500,
+      "state_summary_chars": 1000,
+      "action_guidance_chars": 1200
+    }
+  },
+  "claims": {
+    "ttl_min": 20,
+    "heartbeat_s": 60,
+    "max_lease_lifetime_h": 4
+  },
+  "budget": {
+    "target_utilization": 0.9,
+    "global_daily_cap_pec": null,
+    "poll_interval_s": 60,
+    "max_parallel": 4,
+    "peak_parallel": 1,
+    "peak_reserve_fraction": 0.2,
+    "peak_idle_policy": "allow_standard",
+    "max_defer_min": 300,
+    "prestage_lead_min": 30,
+    "critical_flush_s": 120,
+    "prune_zero_yield_probes": 2,
+    "alloc_states": [
+      "AMPLE",
+      "TIGHT",
+      "CRITICAL",
+      "EXHAUSTED"
+    ]
+  },
+  "usage_probe": {
+    "quota_endpoint": false,
+    "poll_interval_s": 60
+  },
+  "calendar": {
+    "calendar_min_samples": 20,
+    "calendar_tolerance": 0.25,
+    "calendar_ttl_days": 14
+  },
+  "watchdog": {
+    "no_result_cycles": 5,
+    "failed_rounds": 3,
+    "class_repeat": 3,
+    "max_trips": 5,
+    "out_of_envelope_escalate": 2
+  },
+  "sandbox": {
+    "resources": {
+      "cpu": 4,
+      "mem_mb": 4096,
+      "disk_mb": 10240,
+      "wall_time_s": 1800
+    },
+    "idle_lane": "off"
+  },
+  "toolchain": {
+    "allowed_toolchains": [
+      "pytest",
+      "python -m",
+      "node",
+      "tsx",
+      "cargo test",
+      "go test",
+      "make",
+      "bash",
+      "playwright"
+    ],
+    "package_registries": [
+      "https://pypi.org/simple",
+      "https://registry.npmjs.org"
+    ]
+  },
+  "threshold_sources": {
+    "chat.bot_min_interval_s": "goal \u00a72.6 (60)",
+    "chat.max_questions_per_reply": "goal \u00a72.4 (at most three)",
+    "chat.ack_deadline_ms": "goal \u00a72.2 (within 10s)",
+    "amendments.amend_cooloff_min": "goal \u00a72.5 (60)",
+    "amendments.amend_ratify_results": "goal \u00a72.5 (5)",
+    "envelope.envelope_ceiling.path_scopes_max": "goal \u00a72.8 (envelope ceiling)",
+    "envelope.use_reset_cards": "goal \u00a73.5 (default never; spending a reset card is irreversible)",
+    "runs.max_successor_depth": "goal \u00a73.2 (default 2)",
+    "abandon.abandon_zero_yield_cycles": "goal \u00a73.3 (default 8)",
+    "abandon.abandon_spend_fraction": "goal \u00a73.3 (default 0.4)",
+    "mea.executor_budget_s": "paper \u00a73.1/App. A.1 via goal \u00a75 (1800s)",
+    "mea.director_budget_s": "paper \u00a73.1/App. A.1 via goal \u00a75 (300s)",
+    "mea.adjudicator_budget_s": "paper \u00a73.1/App. A.1 via goal \u00a75 (300s)",
+    "mea.max_rounds_per_subgoal": "paper N_max via goal \u00a75; upstream types.py DEFAULT_MAX_ROUNDS=25",
+    "mea.prompt_pack.role_verified_context_chars": "goal \u00a75 (60000); upstream HarnessConfig role_verified_context_chars",
+    "mea.prompt_pack.role_history_chars": "goal \u00a75 (100000); upstream HarnessConfig role_history_chars",
+    "mea.prompt_pack.auditor_output_chars": "goal \u00a75 (24000); upstream HarnessConfig auditor_output_chars",
+    "mea.prompt_pack.audit_report_compact_chars": "upstream auditor_agent.py COMPACT_REPORT_CHARS=2500",
+    "mea.prompt_pack.state_summary_chars": "upstream auditor_agent.py STATE_SUMMARY_CHARS=1000",
+    "mea.prompt_pack.action_guidance_chars": "upstream auditor_agent.py ACTION_GUIDANCE_CHARS=1200",
+    "claims.ttl_min": "goal \u00a77 (20 min)",
+    "claims.heartbeat_s": "goal \u00a77 (60s)",
+    "claims.max_lease_lifetime_h": "goal \u00a77 (4h)",
+    "budget.max_parallel": "goal \u00a76.3 (4)",
+    "budget.peak_parallel": "goal \u00a76.8 (1)",
+    "budget.peak_reserve_fraction": "goal \u00a76.8 (0.2)",
+    "budget.peak_idle_policy": "goal \u00a76.8 (default allow_standard)",
+    "budget.max_defer_min": "goal \u00a76.8 (300)",
+    "budget.prestage_lead_min": "goal \u00a76.8 (30)",
+    "budget.critical_flush_s": "goal \u00a76.3 CRITICAL (wrap within 120s)",
+    "budget.prune_zero_yield_probes": "goal \u00a76.5 (default 2)",
+    "usage_probe.poll_interval_s": "goal \u00a76.1 (poll every 60s)",
+    "calendar.calendar_min_samples": "goal \u00a76.8 (20)",
+    "calendar.calendar_tolerance": "goal \u00a76.8 (25%)",
+    "calendar.calendar_ttl_days": "goal \u00a76.8 (14)",
+    "watchdog.no_result_cycles": "goal \u00a712.3 (5)",
+    "watchdog.failed_rounds": "goal \u00a712.3; upstream dashboard/rules.py rule_repeated_failure default (3)",
+    "watchdog.class_repeat": "goal \u00a712.3 (3)",
+    "watchdog.max_trips": "goal \u00a712.3 (default 5)",
+    "watchdog.out_of_envelope_escalate": "goal \u00a712.3 (more than 2 consecutive)",
+    "toolchain.allowed_toolchains": "goal \u00a78 runner list"
+  }
+}

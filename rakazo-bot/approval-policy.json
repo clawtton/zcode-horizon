@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "_note": "Rakazo approval policy (goal-v3 §0/§3.6). The bot pings only on hard trips and NEVER waits for a reply: gates resolve inside the run (goal §1.4). Chat is the sole control interface; there is no web UI.",
+  "human_surface": "chat-only",
+  "pings": [
+    { "event": "hard_spend_trip", "action": "notify", "wait_for_reply": false },
+    { "event": "envelope_exhausted_twice_on_one_subgoal", "action": "notify", "wait_for_reply": false },
+    { "event": "watchdog_exhaustion", "action": "notify", "wait_for_reply": false },
+    { "event": "run_termination", "action": "notify_with_final_report_path", "wait_for_reply": false }
+  ],
+  "never_ask": [
+    "out_of_envelope_unblocks",
+    "toolchain_provisioning",
+    "amendment_ratification",
+    "successor_dispatch_when_policy_is_derive",
+    "offpeak_deferral",
+    "budget_reallocation_between_runs"
+  ],
+  "message_budget": {
+    "max_questions_per_reply": 3,
+    "unsolicited_coalesce_interval_s": 60,
+    "status_always_answered": true
+  },
+  "classification": {
+    "keyword_first": ["stop", "pause", "resume"],
+    "model_second": true,
+    "ambiguous": "treat_as_status_and_say_so",
+    "mid_round_arrival": "claimed_by_next_round_never_dropped"
+  },
+  "widening": {
+    "narrow_envelope_freely": true,
+    "widen_beyond_ceiling": "refuse_with_explanation"
+  }
+}

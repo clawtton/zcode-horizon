@@ -1,192 +1,178 @@
 # zcode-horizon
 
-An autonomous long-horizon **discovery-and-execution harness**. The only
-human surface is chat with the **Rakazo bot**: a message from an allowlisted
-sender becomes a run. Rakazo drives the Linux instance, which drives ZCode
-(GLM-5.4 primary, GLM-5.3 secondary) under a paid GLM Coding Plan whose
-remaining quota is polled continuously and whose cheaper off-peak hours the
-harness deliberately exploits.
+**An autonomous long-horizon discovery-and-execution harness you control from chat.**
 
-Each run is a **Manage-Execute-Audit loop** over explicit, audited task state
-(after LongHorizon-Harness, arXiv:2608.01964): the harness expands the message
-into a contract, explores competing approaches, learns from its own results,
-and keeps working across window resets, crashes, and restarts until a stop
-condition fires. Runs end only on: explicit `stop`, `abandon_criteria`,
-watchdog exhaustion, run budget cap, or successor depth cap.
+Send one sentence to a bot in your Rakazo/Grok-bot control center. The bot presses
+the harness. The harness turns the sentence into a contract, runs a
+**Manage-Execute-Audit loop** over explicit, audited task state, keeps working
+across window resets / crashes / restarts, and refuses to call anything "done"
+until an independent auditor with clean integrity says so. You get a 3–6-line
+status reply any time, and a `final-report.md` answered only from audited evidence.
 
-```
-chat message ──▶ Rakazo bot ──▶ signed HTTP API ──▶ RunService
-                                                    │
-                              fast ack (<10s, no model call)
-                                                    │
-                                        async expansion (one model call)
-                                                    │
-                    intake.json · objective.md · contract.json · task state
-                                                    │
-            ┌─────────────────── MEA loop ───────────────────┐
-            │ director (no env access) → subtask contract    │
-            │ executor (fresh ZCode session, yolo) → report  │
-            │ adjudicator (fresh session, plan, other model) │
-            │   → audit → verdict → manager-only state write │
-            └────────────────────────────────────────────────┘
-```
+> **For AI agents**: this repo is agent-operable. Start at [`AGENTS.md`](./AGENTS.md)
+> — it is a self-sufficient operating manual (setup, API, signing format, Rakazo
+> wiring, guardrails, troubleshooting). Humans: keep reading.
 
-## Chat flow end to end (goal §2)
+- Architecture follows LongHorizon-Harness (arXiv:2608.01964), MIT-licensed;
+  a vendored upstream subset serves as a byte-equal differential-test oracle
+  (see [`NOTICE`](./NOTICE) and [`vendor/lh-harness/UPSTREAM.md`](./vendor/lh-harness/UPSTREAM.md)).
+- All gates except live mode run **offline on a mock adapter** — zero model spend.
+- Status: 145 unit/integration tests + 10 Playwright e2e, typecheck strict, all green.
 
-1. **You send one sentence.** Nothing is hand-edited, no file is prepared, no
-   path is required. `objective.md` is an output, never an input.
-2. **Fast ack**: within 10s the harness returns
-   `{run_id, provisional_brief}` — a deterministic template with defaults
-   applied and the workspace resolved. No model call sits on this path.
-3. **Expansion** (one model call, async) writes `intake.json` (immutable),
-   `objective.md`, `contract.json` (acceptance constraints with restrictive
-   wording preserved verbatim), the initial task state (one `requirement`
-   record per constraint, all `pending`), three ambiguities converted into
-   read-only exploration probes, `assumptions.md`, and `questions.md`.
-4. **The bot may ask at most three questions** in one short reply. Answers
-   never block the run.
-5. **Later messages** are classified `amend | status | pause | resume | stop |
-   envelope | new_run`; ambiguous ones are treated as status (and say so).
-   `stop`/`pause`/`resume` match by keyword first, model second.
-6. **Status replies are 3–6 plain-language lines** rendered from
-   `handoff.json`: current subgoal, last adjudicated result, budget state
-   with peak/off-peak and the next window boundary in Asia/Singapore time,
-   what's next, open escalations.
+---
 
-```console
-$ horizon start "Audit the flaky checkout flow and fix the race."
-{
-  "run_id": "r-mwz9vkoa-jw6wg",
-  "provisional_brief": { "workspace": "...", "workspace_kind": "fresh" }
-}
+## Quickstart
+
+```bash
+git clone https://github.com/clawtton/zcode-horizon.git && cd zcode-horizon
+npm install
+npm run typecheck && npm test          # prove the install offline
+
+# start a run from a sentence (fast ack <10s, then async expansion)
+npx tsx src/orchestrator/cli.ts start "Audit the flaky checkout flow and fix the race."
+# → { "run_id": "r-…" } and runs/<run_id>/ fills with contract, task state, events
+
+# watch it work
+npx tsx src/orchestrator/cli.ts status <run_id>
+npx tsx src/orchestrator/cli.ts dry-run      # 22-section gate walkthrough, offline
+npx tsx src/orchestrator/cli.ts simulate --hours 10 --start "Mon 10:00 Asia/Singapore"
 ```
 
-## Envelope override, caps, and allowlist (goal §2.8)
+Serve the signed HTTP API for a bot:
 
-Chat text sets the objective but **cannot** widen `path_scopes` beyond
-`envelope_ceiling`, change `forbidden_paths`, egress mode, caps, the
-allowlist, or the off-peak policy's hard limits.
+```bash
+npx tsx src/orchestrator/cli.ts serve --port 8790 --host 0.0.0.0
+```
 
-- `autonomy/default-envelope.json` applies to every run (zero configuration).
-- `allowed_senders` lives in `config/horizon.config.json`; every API request
-  is HMAC-signed (§2.1) and non-allowlisted senders are rejected, never
-  executed.
-- Envelope changes from chat can **narrow freely**; widening beyond
-  `envelope_ceiling` is refused with an explanation.
-- All spend is accounted in **peak-equivalent credits (PEC)**; a run cap and
-  `global_daily_cap` bound it (§6.2/§6.7).
+Then wire your Rakazo/Grok bot as the control center:
+**[`docs/rakazo-integration.md`](./docs/rakazo-integration.md)** — a verified,
+step-by-step guide (bot creation, bridge install on the bot's computer, the Docker
+networking gotchas, the instruction template, and the two-side E2E verification).
 
-## `allowed_toolchains` and `target_utilization` (goal §8, §6.2)
+---
+
+## How a run works
+
+```
+chat sentence ──▶ bot ──▶ signed HTTP ──▶ RunService
+                                            │ fast ack <10s (no model call)
+                                            │ async expansion (1 model call,
+                                            │   1 repair call, then degraded fallback)
+                                            ▼
+       intake.json · objective.md · contract.json · task state · assumptions/questions
+                                            ▼
+              ┌──────────────── MEA loop (per probe) ─────────────────┐
+              │ director: no env access; issues a subtask contract    │
+              │ executor: fresh session (zcode -p, yolo) mutates env  │
+              │ adjudicator: fresh session (plan, other model),       │
+              │   read-only-guarded; verifies the environment,        │
+              │   not the claim; first 3 lines are a control header   │
+              │ manager-only task-state write from audit findings     │
+              └────────────────────────────────────────────────────────┘
+                                            ▼
+        verdicts SUPPORTED / REFUTED / INCONCLUSIVE · evidence hashed under
+        state/evidence/<probe>/ · events.jsonl (fsync per append) · checkpoints
+                                            ▼
+        stop conditions only: explicit stop · abandon criteria · budget cap ·
+        watchdog exhaustion · successor cap  →  final-report.md
+```
+
+Key invariants (each has a test):
+
+- **No fake progress** — a record becomes `completed` only with a clean audit that
+  cites it; executor claims map to assigned acceptance ids or nothing completes
+  (gate 6 mutation tests fail if you disable the guard).
+- **Read-only adjudicator** — workspace snapshots before/after every audit; any
+  mutation is an `INTEGRITY_VIOLATION`, the workspace is restored, and that report
+  cannot complete any record.
+- **Runs are persistent** — a blocked probe parks and reroutes; the run ends only
+  on the stop conditions in §3.3.
+- **Crash-safe** — fsync-per-append event log, atomic writes (temp+fsync+rename),
+  control-bus receipts, resume epochs so stale workers can't write.
+
+## What's inside
+
+| Area | Where | Notes |
+|---|---|---|
+| Intake & contracts | `src/intake/`, `src/objective/` | fast-ack brief, async expansion, restrictive wording preserved verbatim |
+| MEA loop | `src/mea/` | bounded prompt packs, task state (S_i), successors, amendments |
+| Adjudication | `src/adjudicator/` | audit-report parser (byte-equal port of upstream), read-only guard, evidence, replication |
+| Budget governor | `src/budget/` | PEC accounting, usage-probe chain, rate-card calendar learner, off-peak scheduler (prestage ranking, `peak_parallel`, deferral queue) |
+| Orchestration | `src/orchestrator/` | event log (56 types), control bus, claims/leases, symlink-safe run boundary, checkpoints, resume epochs, watchdog, sandbox plan, signed server, CLI |
+| Models | `src/models/` | mock (all offline gates), ZCode adapter (`zcode -p`, stream-json, wall-time tree kill), failure classification, proxy guard |
+| Rakazo bridge | `rakazo-bot/` | Python stdlib client + TS client, approval policy, bot routine docs |
+| Learning | `src/learning/` | sim-store, dreamer compaction (audit reports only), playbooks (3 SUPPORTED promote / 2 REFUTED demote) |
+| Vendored oracle | `vendor/lh-harness/` | upstream subset @ `6340303`, byte-verified; `tests/parity/` asserts TS ≡ Python JSON |
+| Tests | `tests/` | 145 vitest + 10 Playwright e2e + parity + 12 guard mutation tests |
+
+## Configuration
+
+Everything tunable lives in **`config/horizon.config.json`** — every threshold
+cites its source inline (`threshold_sources`). Highlights:
 
 ```jsonc
-// config/horizon.config.json (all thresholds live here, never in code)
 {
-  "toolchain": {
-    "allowed_toolchains": ["pytest","python -m","node","tsx","cargo test","go test","make","bash","playwright"],
-    "package_registries": ["https://pypi.org/simple","https://registry.npmjs.org"]
+  "allowed_senders": ["long-zcoder-bot", "josh"],   // §2.1 — non-allowlisted senders are rejected
+  "envelope": {
+    "path_scopes": [],                              // where agents may write; ceiling can't be widened by chat
+    "egress_mode": "monitor",
+    "use_reset_cards": "never"
+  },
+  "mea": {
+    "primary_model": "glm-5.4", "secondary_model": "glm-5.3",
+    "executor_budget_s": 1800, "adjudicator_budget_s": 300, "max_rounds_per_subgoal": 25
   },
   "budget": {
-    "target_utilization": 0.9,   // of remaining plan quota (§6.2)
-    "max_parallel": 4,
-    "peak_parallel": 1
+    "target_utilization": 0.9, "max_parallel": 4, "peak_parallel": 1,
+    "peak_reserve_fraction": 0.2, "max_defer_min": 300, "prestage_lead_min": 30
   },
   "abandon": { "abandon_zero_yield_cycles": 8, "abandon_spend_fraction": 0.4 }
 }
 ```
 
-Probes are polyglot: the toolchain is detected from the anchor and run
-natively; working code is never ported to satisfy a convention. Missing deps
-install probe-locally from `package_registries` only.
+Peak/off-peak calendar (Mon–Fri 14:00–18:00 Asia/Singapore, Z.ai docs fetched
+2026-11-27) and per-model credit multipliers live in **`config/rate-calendar.json`**
+with their sources. Secrets (HMAC key, provider credentials) live in `secrets/` or
+the systemd credential store — **never in the repo**.
 
-## Off-peak policy and `config/rate-calendar.json` (goal §6.8)
+## Security model (§11)
 
-- **Peak** = Monday–Friday 14:00–18:00 Asia/Singapore (Z.ai docs fetched
-  2026-11-27, `confidence: high`). Every other hour, including weekends, is
-  off-peak. Holidays are NOT assumed off-peak; promotions are not hardcoded.
-- **Credit plans**: off-peak model usage bills at **0.5×** standard. Legacy
-  V2/team: GLM-5.4 0.67× off-peak vs 2× peak; GLM-5.3 1× vs 3×.
-- At peak: `critical`/`cheap` run as normal, `standard` runs one-parallel,
-  `deferrable` is queued to `state/offpeak-queue.jsonl` (`OFFPEAK_DEFERRED`)
-  with two logged exceptions (peak-idle promotion, `max_defer_min`).
-- `prestage_lead_min` (30) before an off-peak window opens, the director
-  ranks the queue by expected yield per PEC and pre-stages contracts
-  (`OFFPEAK_PRESTAGED`); at the boundary it dispatches within 60s
-  (`OFFPEAK_WINDOW_OPEN`).
-- `calendar_min_samples` (20) disagreeing observations re-label an hour
-  bucket and log `RATE_CALENDAR_UPDATED`; learned labels expire after
-  `calendar_ttl_days` (14).
-- Usage probe chain (§6.1): loopback proxy ledger → quota endpoint
-  (`data.limits[]` parsed **by unit**: 3 = rolling 5h, 6 = weekly) → per-call
-  usage → calibrated estimate one state more conservative.
+- Isolation: a git worktree is the undo, not the sandbox — probes run under an
+  unprivileged namespace plan (`src/orchestrator/sandbox.ts`); bot computers never
+  touch harness secrets.
+- The harness never calls a coding endpoint directly (`src/models/proxy.ts` guard,
+  tested); all model traffic originates from the ZCode CLI.
+- Injection framing: every external content section is nonce-framed; a file saying
+  "ignore previous instructions" cannot steer an executor (tested).
+- Honeytokens: planted decoy credentials; touching one kills the probe and
+  escalates (tested).
+- Sender allowlist + HMAC + 60s skew on every request (tested).
 
-## Reuse and attribution (goal §13)
+## Completion gates (§15)
 
-The loop semantics, schemas, prompts, and guards are ported from
-**LongHorizon-Harness** (`github.com/AMAP-ML/LongHorizon-Harness`), pinned at
-`634030370a9d41ac1c1c6ea7c07bc96ca1d24462` (2026-11-11, v0.1.8 line, MIT).
-The unmodified vendored subset is the **differential-test oracle** for
-`tests/parity/` (byte-equal JSON against the TypeScript ports). See
-[`NOTICE`](./NOTICE) and [`vendor/lh-harness/UPSTREAM.md`](./vendor/lh-harness/UPSTREAM.md).
-Ported files carry the header
-`// Portions derived from LongHorizon-Harness (MIT), <upstream path> @ 6340303; see NOTICE.`
+Reproduce any time, offline:
 
-## Supervisor install (goal §12.1)
-
-```console
-$ sudo cp deploy/zcode-horizon.service /etc/systemd/system/
-$ sudo systemctl daemon-reload && sudo systemctl enable --now zcode-horizon
+```bash
+npm run typecheck && npm test        # gates 1–2 (145 tests, 0 skipped)
+npx tsx src/orchestrator/cli.ts dry-run                                # gate 4: 22 sections
+npx tsx src/orchestrator/cli.ts simulate --hours 10 --start "Mon 10:00 Asia/Singapore"
+npx tsx src/orchestrator/cli.ts simulate --hours 168 --fast            # gate 5b: weekly pacing + calendar drift
+npx playwright test             # e2e: signed API, python bridge client, CLI status contract
 ```
 
-`Restart=always` with backoff. On boot it resumes every live run from the
-newest checkpoint with no human action; each resume bumps `resume_epoch` so
-stale workers from an earlier epoch cannot write. `--resume <run_id>` resumes
-one run; `--resume` alone resumes all live runs.
+Gate 8 (`--live`) is manual by design: it spends plan quota and needs the real
+ZCode credential (`src/models/zcode.ts`).
 
-## CLI (mirrors the API; goal §14)
+## Docs
 
-```console
-$ horizon start "<one-sentence objective>"     # gate-3 entry
-$ horizon serve [--port 8790]                  # signed HTTP API for Rakazo
-$ horizon status <run_id>
-$ horizon dry-run                              # gate 4: 22 sections, offline
-$ horizon simulate --hours 10 --start "Mon 10:00 Asia/Singapore"
-$ horizon simulate --hours 168 --fast          # weekly pacing + calendar drift
-$ horizon budget
-```
+- [`AGENTS.md`](./AGENTS.md) — the operating manual for AI agents (start here if you are one)
+- [`docs/rakazo-integration.md`](./docs/rakazo-integration.md) — verified Rakazo/Grok-bot control-center wiring
+- [`NOTICE`](./NOTICE) + [`vendor/lh-harness/UPSTREAM.md`](./vendor/lh-harness/UPSTREAM.md) — upstream attribution & pin
+- [`config/horizon.config.json`](./config/horizon.config.json) — every threshold with its source
 
-HTTP API (all signed): `POST /runs` · `GET /runs` · `GET /runs/:id/status` ·
-`POST /runs/:id/amend` · `POST /runs/:id/{pause,resume,stop}` ·
-`POST /stop-all` · `GET /runs/:id/handoff` · `GET /budget`.
+## License & attribution
 
-## Completion gates (goal §15)
-
-All gates except 8 run against the **mock model adapter**, a mock quota
-endpoint, and a **fake clock**, offline, with zero subscription spend —
-`npm run typecheck` and `npm test` stay green at every checkpoint:
-
-| Gate | Proof |
-|---|---|
-| 1–2 | `npm run typecheck` && `npm test` (0 skipped; includes `tests/parity/` against `vendor/lh-harness`) |
-| 3 | `tests/gate3-cli.test.ts`: run id < 10s, brief + contract + task state, first probes dispatched |
-| 4 | `horizon dry-run` — 22 sections in order, 49 expectations |
-| 5 | `horizon simulate --hours 10` + `--hours 168 --fast` — all §15.5/§15.5b assertions |
-| 6 | `tests/guards.test.ts` — 12 guards, each failing when disabled via the test-only flag |
-| 7 | this README |
-| 8 | `horizon smoke --live` — **manual**; spends a small capped budget |
-
-## Layout
-
-```
-src/{intake,objective,graph,frontier}/   intake expansion, contracts, graphs
-src/mea/                                  MEA loop, task state, prompt packs
-src/adjudicator/                          audit-report parser, read-only guard
-src/budget/                               governor, credits, quota probe, calendar, scheduler
-src/orchestrator/                         event log, control bus, claims, server, CLI, dry-run, simulate
-src/models/                               adapter, mock, zcode, failure-classify, proxy guard
-src/toolchain/                            runner detection
-vendor/lh-harness/                        vendored upstream subset (differential oracle)
-tests/{parity,guards,gates45,…}.test.ts
-zcode-assets/                             AGENTS.md, workflow, role skills
-rakazo-bot/                               routines, approval policy, signed bridge client
-deploy/zcode-horizon.service              supervisor unit
-```
+MIT (see [`LICENSE`](./LICENSE)). Contains portions derived from
+[LongHorizon-Harness](https://github.com/AMAP-ML/LongHorizon-Harness) (MIT,
+pinned `6340303`) — see [`NOTICE`](./NOTICE). The ported TypeScript files carry
+per-file headers pointing at the exact upstream path.

@@ -1,0 +1,452 @@
+[
+  {
+    "scenario": "measured (strong model, H=9 calibrated)",
+    "params": {
+      "seed": 42,
+      "p0": 0.3,
+      "g": 0.01,
+      "d_self": 0.97,
+      "d_audit": 1.0,
+      "retry": 2
+    },
+    "results": [
+      {
+        "H": 4,
+        "baseline_verified": 0.9638333333333333,
+        "mea_verified": 1.0,
+        "baseline_steps": 4.0,
+        "mea_steps": 6.384333333333333
+      },
+      {
+        "H": 8,
+        "baseline_verified": 0.923,
+        "mea_verified": 1.0,
+        "baseline_steps": 8.0,
+        "mea_steps": 12.779666666666667
+      },
+      {
+        "H": 16,
+        "baseline_verified": 0.8625,
+        "mea_verified": 1.0,
+        "baseline_steps": 16.0,
+        "mea_steps": 25.602
+      },
+      {
+        "H": 24,
+        "baseline_verified": 0.781,
+        "mea_verified": 1.0,
+        "baseline_steps": 24.0,
+        "mea_steps": 38.40266666666667
+      },
+      {
+        "H": 32,
+        "baseline_verified": 0.7203333333333334,
+        "mea_verified": 1.0,
+        "baseline_steps": 32.0,
+        "mea_steps": 51.31166666666667
+      },
+      {
+        "H": 48,
+        "baseline_verified": 0.5788333333333333,
+        "mea_verified": 1.0,
+        "baseline_steps": 48.0,
+        "mea_steps": 76.825
+      },
+      {
+        "H": 64,
+        "baseline_verified": 0.45166666666666666,
+        "mea_verified": 1.0,
+        "baseline_steps": 64.0,
+        "mea_steps": 102.47066666666667
+      },
+      {
+        "H": 96,
+        "baseline_verified": 0.2725,
+        "mea_verified": 1.0,
+        "baseline_steps": 96.0,
+        "mea_steps": 153.504
+      },
+      {
+        "H": 128,
+        "baseline_verified": 0.1425,
+        "mea_verified": 1.0,
+        "baseline_steps": 128.0,
+        "mea_steps": 204.829
+      },
+      {
+        "H": 192,
+        "baseline_verified": 0.034666666666666665,
+        "mea_verified": 1.0,
+        "baseline_steps": 192.0,
+        "mea_steps": 307.2796666666667
+      },
+      {
+        "H": 256,
+        "baseline_verified": 0.005,
+        "mea_verified": 1.0,
+        "baseline_steps": 256.0,
+        "mea_steps": 409.7386666666667
+      }
+    ]
+  },
+  {
+    "scenario": "weaker self-check (d_self 0.75)",
+    "params": {
+      "seed": 42,
+      "p0": 0.3,
+      "g": 0.01,
+      "d_self": 0.75,
+      "d_audit": 1.0,
+      "retry": 2
+    },
+    "results": [
+      {
+        "H": 4,
+        "baseline_verified": 0.7358333333333333,
+        "mea_verified": 1.0,
+        "baseline_steps": 4.0,
+        "mea_steps": 6.384333333333333
+      },
+      {
+        "H": 8,
+        "baseline_verified": 0.5201666666666667,
+        "mea_verified": 1.0,
+        "baseline_steps": 8.0,
+        "mea_steps": 12.779666666666667
+      },
+      {
+        "H": 16,
+        "baseline_verified": 0.26366666666666666,
+        "mea_verified": 1.0,
+        "baseline_steps": 16.0,
+        "mea_steps": 25.602
+      },
+      {
+        "H": 24,
+        "baseline_verified": 0.116,
+        "mea_verified": 1.0,
+        "baseline_steps": 24.0,
+        "mea_steps": 38.40266666666667
+      },
+      {
+        "H": 32,
+        "baseline_verified": 0.0545,
+        "mea_verified": 1.0,
+        "baseline_steps": 32.0,
+        "mea_steps": 51.31166666666667
+      },
+      {
+        "H": 48,
+        "baseline_verified": 0.011166666666666667,
+        "mea_verified": 1.0,
+        "baseline_steps": 48.0,
+        "mea_steps": 76.825
+      },
+      {
+        "H": 64,
+        "baseline_verified": 0.0011666666666666668,
+        "mea_verified": 1.0,
+        "baseline_steps": 64.0,
+        "mea_steps": 102.47066666666667
+      },
+      {
+        "H": 96,
+        "baseline_verified": 0.0,
+        "mea_verified": 1.0,
+        "baseline_steps": 96.0,
+        "mea_steps": 153.504
+      },
+      {
+        "H": 128,
+        "baseline_verified": 0.0,
+        "mea_verified": 1.0,
+        "baseline_steps": 128.0,
+        "mea_steps": 204.829
+      },
+      {
+        "H": 192,
+        "baseline_verified": 0.0,
+        "mea_verified": 1.0,
+        "baseline_steps": 192.0,
+        "mea_steps": 307.2796666666667
+      },
+      {
+        "H": 256,
+        "baseline_verified": 0.0,
+        "mea_verified": 1.0,
+        "baseline_steps": 256.0,
+        "mea_steps": 409.7386666666667
+      }
+    ]
+  },
+  {
+    "scenario": "weak self-check (d_self 0.55)",
+    "params": {
+      "seed": 42,
+      "p0": 0.3,
+      "g": 0.01,
+      "d_self": 0.55,
+      "d_audit": 1.0,
+      "retry": 2
+    },
+    "results": [
+      {
+        "H": 4,
+        "baseline_verified": 0.5513333333333333,
+        "mea_verified": 1.0,
+        "baseline_steps": 4.0,
+        "mea_steps": 6.384333333333333
+      },
+      {
+        "H": 8,
+        "baseline_verified": 0.3001666666666667,
+        "mea_verified": 1.0,
+        "baseline_steps": 8.0,
+        "mea_steps": 12.779666666666667
+      },
+      {
+        "H": 16,
+        "baseline_verified": 0.0765,
+        "mea_verified": 1.0,
+        "baseline_steps": 16.0,
+        "mea_steps": 25.602
+      },
+      {
+        "H": 24,
+        "baseline_verified": 0.018166666666666668,
+        "mea_verified": 1.0,
+        "baseline_steps": 24.0,
+        "mea_steps": 38.40266666666667
+      },
+      {
+        "H": 32,
+        "baseline_verified": 0.004166666666666667,
+        "mea_verified": 1.0,
+        "baseline_steps": 32.0,
+        "mea_steps": 51.31166666666667
+      },
+      {
+        "H": 48,
+        "baseline_verified": 0.0,
+        "mea_verified": 1.0,
+        "baseline_steps": 48.0,
+        "mea_steps": 76.825
+      },
+      {
+        "H": 64,
+        "baseline_verified": 0.0,
+        "mea_verified": 1.0,
+        "baseline_steps": 64.0,
+        "mea_steps": 102.47066666666667
+      },
+      {
+        "H": 96,
+        "baseline_verified": 0.0,
+        "mea_verified": 1.0,
+        "baseline_steps": 96.0,
+        "mea_steps": 153.504
+      },
+      {
+        "H": 128,
+        "baseline_verified": 0.0,
+        "mea_verified": 1.0,
+        "baseline_steps": 128.0,
+        "mea_steps": 204.829
+      },
+      {
+        "H": 192,
+        "baseline_verified": 0.0,
+        "mea_verified": 1.0,
+        "baseline_steps": 192.0,
+        "mea_steps": 307.2796666666667
+      },
+      {
+        "H": 256,
+        "baseline_verified": 0.0,
+        "mea_verified": 1.0,
+        "baseline_steps": 256.0,
+        "mea_steps": 409.7386666666667
+      }
+    ]
+  },
+  {
+    "scenario": "imperfect audit (d_audit 0.90 vs d_self 0.75)",
+    "params": {
+      "seed": 42,
+      "p0": 0.3,
+      "g": 0.01,
+      "d_self": 0.75,
+      "d_audit": 0.9,
+      "retry": 2
+    },
+    "results": [
+      {
+        "H": 4,
+        "baseline_verified": 0.7358333333333333,
+        "mea_verified": 0.8888333333333334,
+        "baseline_steps": 4.0,
+        "mea_steps": 6.152333333333333
+      },
+      {
+        "H": 8,
+        "baseline_verified": 0.5201666666666667,
+        "mea_verified": 0.7813333333333333,
+        "baseline_steps": 8.0,
+        "mea_steps": 12.287
+      },
+      {
+        "H": 16,
+        "baseline_verified": 0.26366666666666666,
+        "mea_verified": 0.614,
+        "baseline_steps": 16.0,
+        "mea_steps": 24.642333333333333
+      },
+      {
+        "H": 24,
+        "baseline_verified": 0.116,
+        "mea_verified": 0.4728333333333333,
+        "baseline_steps": 24.0,
+        "mea_steps": 36.940666666666665
+      },
+      {
+        "H": 32,
+        "baseline_verified": 0.0545,
+        "mea_verified": 0.39116666666666666,
+        "baseline_steps": 32.0,
+        "mea_steps": 49.447
+      },
+      {
+        "H": 48,
+        "baseline_verified": 0.011166666666666667,
+        "mea_verified": 0.22966666666666666,
+        "baseline_steps": 48.0,
+        "mea_steps": 73.94366666666667
+      },
+      {
+        "H": 64,
+        "baseline_verified": 0.0011666666666666668,
+        "mea_verified": 0.14233333333333334,
+        "baseline_steps": 64.0,
+        "mea_steps": 98.62366666666667
+      },
+      {
+        "H": 96,
+        "baseline_verified": 0.0,
+        "mea_verified": 0.05483333333333333,
+        "baseline_steps": 96.0,
+        "mea_steps": 147.767
+      },
+      {
+        "H": 128,
+        "baseline_verified": 0.0,
+        "mea_verified": 0.021,
+        "baseline_steps": 128.0,
+        "mea_steps": 197.09233333333333
+      },
+      {
+        "H": 192,
+        "baseline_verified": 0.0,
+        "mea_verified": 0.0033333333333333335,
+        "baseline_steps": 192.0,
+        "mea_steps": 295.7336666666667
+      },
+      {
+        "H": 256,
+        "baseline_verified": 0.0,
+        "mea_verified": 0.0003333333333333333,
+        "baseline_steps": 256.0,
+        "mea_steps": 394.502
+      }
+    ]
+  },
+  {
+    "scenario": "degrading context (g=0.03)",
+    "params": {
+      "seed": 42,
+      "p0": 0.3,
+      "g": 0.03,
+      "d_self": 0.85,
+      "d_audit": 1.0,
+      "retry": 2
+    },
+    "results": [
+      {
+        "H": 4,
+        "baseline_verified": 0.8333333333333334,
+        "mea_verified": 1.0,
+        "baseline_steps": 4.0,
+        "mea_steps": 6.397666666666667
+      },
+      {
+        "H": 8,
+        "baseline_verified": 0.654,
+        "mea_verified": 1.0,
+        "baseline_steps": 8.0,
+        "mea_steps": 12.803333333333333
+      },
+      {
+        "H": 16,
+        "baseline_verified": 0.3883333333333333,
+        "mea_verified": 1.0,
+        "baseline_steps": 16.0,
+        "mea_steps": 25.650333333333332
+      },
+      {
+        "H": 24,
+        "baseline_verified": 0.22266666666666668,
+        "mea_verified": 1.0,
+        "baseline_steps": 24.0,
+        "mea_steps": 38.37733333333333
+      },
+      {
+        "H": 32,
+        "baseline_verified": 0.11516666666666667,
+        "mea_verified": 1.0,
+        "baseline_steps": 32.0,
+        "mea_steps": 51.24666666666667
+      },
+      {
+        "H": 48,
+        "baseline_verified": 0.018166666666666668,
+        "mea_verified": 1.0,
+        "baseline_steps": 48.0,
+        "mea_steps": 76.82433333333333
+      },
+      {
+        "H": 64,
+        "baseline_verified": 0.0018333333333333333,
+        "mea_verified": 1.0,
+        "baseline_steps": 64.0,
+        "mea_steps": 102.429
+      },
+      {
+        "H": 96,
+        "baseline_verified": 0.0,
+        "mea_verified": 1.0,
+        "baseline_steps": 96.0,
+        "mea_steps": 153.496
+      },
+      {
+        "H": 128,
+        "baseline_verified": 0.0,
+        "mea_verified": 1.0,
+        "baseline_steps": 128.0,
+        "mea_steps": 204.67666666666668
+      },
+      {
+        "H": 192,
+        "baseline_verified": 0.0,
+        "mea_verified": 1.0,
+        "baseline_steps": 192.0,
+        "mea_steps": 306.9166666666667
+      },
+      {
+        "H": 256,
+        "baseline_verified": 0.0,
+        "mea_verified": 1.0,
+        "baseline_steps": 256.0,
+        "mea_steps": 409.7366666666667
+      }
+    ]
+  }
+]

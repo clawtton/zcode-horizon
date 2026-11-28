@@ -1,0 +1,8 @@
+{
+  "manager_model": "GLM-5.3-Flash (fresh subagent session)",
+  "tokens": 24878,
+  "tool_uses": 0,
+  "duration_s": 166,
+  "probes": ["P1-parser", "P2-calculator", "P3-report", "P4-integration"],
+  "ordering_rationale": "P1 first (data contract for other modules); P2/P3 leaf modules; P4 last as integration gate over R1-R9"
+}

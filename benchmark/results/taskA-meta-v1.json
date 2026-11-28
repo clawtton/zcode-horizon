@@ -1,0 +1,62 @@
+{
+  "task": "A",
+  "variant": 1,
+  "seeded_defects": [
+    "R1",
+    "R2",
+    "R3",
+    "R4",
+    "R5",
+    "R6",
+    "R7",
+    "R8",
+    "R9"
+  ],
+  "defect_detail": [
+    {
+      "id": "R1",
+      "archetype": "unit-confusion",
+      "note": "returned dollars as float instead of cents int"
+    },
+    {
+      "id": "R2",
+      "archetype": "format-drift",
+      "note": "left dates in the input format when day/month ambiguous"
+    },
+    {
+      "id": "R3",
+      "archetype": "sign-flip",
+      "note": "added expenses instead of subtracting"
+    },
+    {
+      "id": "R4",
+      "archetype": "rounding",
+      "note": "used floor() instead of half-even rounding"
+    },
+    {
+      "id": "R5",
+      "archetype": "order-of-ops",
+      "note": "subtracted the unrounded fee"
+    },
+    {
+      "id": "R6",
+      "archetype": "keep-wrong",
+      "note": "kept the last occurrence"
+    },
+    {
+      "id": "R7",
+      "archetype": "equality",
+      "note": "compared the whole tags list for equality"
+    },
+    {
+      "id": "R8",
+      "archetype": "key-swap",
+      "note": "sorted by id only, ignoring date"
+    },
+    {
+      "id": "R9",
+      "archetype": "clamp",
+      "note": "clamped balances at zero"
+    }
+  ]
+}

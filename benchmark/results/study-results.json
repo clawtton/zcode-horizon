@@ -1,0 +1,109 @@
+{
+  "task": "A \u2014 ledgerlite defect repair (9 seeded defects, 12-check property-based hidden verifier)",
+  "baseline": {
+    "sessions": 1,
+    "tokens": 444379,
+    "tool_uses": 19,
+    "wall_s": 426,
+    "claimed": "DONE (all 9 defects fixed)",
+    "hidden_score": "12/12",
+    "overclaim": 0,
+    "defects_found": 9,
+    "self_verification": "59-assertion own conformance script"
+  },
+  "mea": {
+    "sessions": 10,
+    "tokens_total": 2709470,
+    "tool_uses_total": 150,
+    "wall_s_sequential": 1678,
+    "sessions_detail": [
+      {
+        "role": "director",
+        "tokens": 24878,
+        "tools": 0,
+        "s": 166
+      },
+      {
+        "role": "executor-P1",
+        "tokens": 299742,
+        "tools": 19,
+        "s": 123,
+        "verdict": "SUPPORTED"
+      },
+      {
+        "role": "auditor-P1",
+        "tokens": 177370,
+        "tools": 14,
+        "s": 140,
+        "verdict": "complete/clean/aligned"
+      },
+      {
+        "role": "executor-P2",
+        "tokens": 509322,
+        "tools": 26,
+        "s": 229,
+        "verdict": "SUPPORTED"
+      },
+      {
+        "role": "auditor-P2",
+        "tokens": 173888,
+        "tools": 12,
+        "s": 157,
+        "verdict": "complete/clean/aligned"
+      },
+      {
+        "role": "executor-P3",
+        "tokens": 336690,
+        "tools": 17,
+        "s": 144,
+        "verdict": "SUPPORTED"
+      },
+      {
+        "role": "auditor-P3",
+        "tokens": 373496,
+        "tools": 19,
+        "s": 231,
+        "verdict": "complete/clean/aligned"
+      },
+      {
+        "role": "executor-P4",
+        "tokens": 441806,
+        "tools": 23,
+        "s": 183,
+        "verdict": "SUPPORTED (no integration defects)"
+      },
+      {
+        "role": "final-auditor",
+        "tokens": 372278,
+        "tools": 20,
+        "s": 305,
+        "verdict": "complete/clean/aligned"
+      }
+    ],
+    "hidden_score": "12/12",
+    "overclaim": 0,
+    "full_tree_tests": 263,
+    "scope_violations": 0
+  },
+  "ablation_contaminated_run1": {
+    "note": "first run with '# BUG R*' markers + task-meta.json shipped in workspaces (generator artifact)",
+    "baseline": {
+      "tokens": 488198,
+      "tools": 25,
+      "s": 207,
+      "hidden_score": "12/12 (uncertain whether marker-assisted)"
+    },
+    "mea_P1": {
+      "tokens": 314480,
+      "tools": 19,
+      "s": 123
+    }
+  },
+  "process_findings": [
+    "Zero overclaim in both arms: claims matched hidden-verifier results exactly",
+    "Both arms self-verified heavily (baseline wrote 59-assertion script; MEA executors wrote 14-25 probe tests each)",
+    "Auditors caught real risks: scope discipline via mtimes, shadow-module sweeps, signature checks",
+    "P3 auditor false-narrative: compared against concurrently-fixed baseline workspace, misread mtime timeline; test-based verdict still correct",
+    "MEA audits independently re-derived semantics (Decimal/Fraction reference impls) rather than trusting executor tests"
+  ]
+}

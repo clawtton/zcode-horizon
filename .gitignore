@@ -11,3 +11,5 @@ blob-report/
 research/
 autonomy/autonomy.md
 autonomy/escalations.jsonl
+benchmark/workspaces/
+test-results/

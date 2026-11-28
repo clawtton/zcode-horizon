@@ -32,6 +32,11 @@ import type { AuditReport } from "./types.ts";
 import { guardEnabled } from "../config.ts";
 import { frameContent, injectionFramingPreamble, scanForOverride } from "../orchestrator/injection-guard.ts";
 import { plantHoneytokens, scanForHoneytokens, type Honeytoken } from "../orchestrator/honeytokens.ts";
+import { classifyProviderFailure, routingFor } from "../models/failure-classify.ts";
+import { appendLedgerEntry } from "../budget/ledger-file.ts";
+import type { BudgetGovernor } from "../budget/governor.ts";
+import type { EventLog } from "../orchestrator/event-log.ts";
+import { isPremiumAdapter } from "../models/adapter.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -105,6 +110,27 @@ export async function dispatchProbe(ctx: RunCtx, spec: ProbeSpec): Promise<Probe
 
   let staging: string | null = null;
   try {
+    // Budget gate (goal §6.3): an EXHAUSTED governor halts dispatch; the probe
+    // parks rather than failing — quota is never a probe failure (§8).
+    if (ctx.governor) {
+      const snapshot = ctx.governor.snapshot(new Date(), null);
+      if (snapshot.state === "EXHAUSTED") {
+        await ctx.events.append("BUDGET_EXHAUSTED", {
+          probe_id: spec.probeId,
+          pec_spent: Math.round(snapshot.pec_spent * 100) / 100,
+          pec_cap: snapshot.pec_cap,
+        });
+        await ctx.frontier.setStatus(spec.frontierNodeId ?? spec.probeId, "parked", { dead_reason: "budget exhausted" });
+        return {
+          probe_id: spec.probeId,
+          verdict: "SKIPPED",
+          completion: "blocked",
+          integrity: "clean",
+          contract_audit: "unknown",
+          note: "budget exhausted; dispatch halted (goal §6.3)",
+        };
+      }
+    }
     await ctx.events.append("DISPATCH", { probe_id: spec.probeId, role: "executor", probe_class: spec.probeClass });
 
     // --- Executor: fresh session, only intake + task state + contract. ---
@@ -145,14 +171,7 @@ export async function dispatchProbe(ctx: RunCtx, spec: ProbeSpec): Promise<Probe
     const executorResult = await ctx.adapters.primary.runEpisode(executorPrompt.text, { cwd: ctx.workspace, env: {} }, {
       max_duration_seconds: cfg.horizon.mea.executor_budget_s,
     });
-    const usage = (executorResult.metadata["usage"] ?? {}) as Record<string, number>;
-    await ctx.events.append("MODEL_CALL", {
-      model: String(executorResult.metadata["model"] ?? ctx.adapters.primary.name),
-      role: "executor",
-      input_tokens: usage["input_tokens"] ?? 0,
-      output_tokens: usage["output_tokens"] ?? 0,
-      cached_tokens: usage["cached_tokens"] ?? 0,
-    });
+    await recordModelCall(ctx, spec, "executor", executorResult, ctx.adapters.primary.name);
 
     // Honeytoken scan over the episode's actions log and report (goal §11).
     if (honeytokens.length > 0) {
@@ -191,11 +210,27 @@ export async function dispatchProbe(ctx: RunCtx, spec: ProbeSpec): Promise<Probe
     );
 
     if (executorResult.status !== "done") {
+      // Classify per goal §8: quota ⇒ governor EXHAUSTED, never a probe failure;
+      // authentication ⇒ escalate; rate-limit/network ⇒ the caller may retry.
+      const failure = classifyProviderFailure({
+        status: executorResult.status,
+        error: executorResult.error,
+        actions_log: executorResult.actions_log,
+        exit_code: typeof executorResult.metadata["exit_code"] === "number" ? (executorResult.metadata["exit_code"] as number) : undefined,
+      });
+      const routing = failure ? routingFor(failure) : null;
+      if (failure && routing === "exhausted" && ctx.governor) {
+        ctx.governor.markQuotaFailure();
+        await ctx.events.append("BUDGET_EXHAUSTED", { probe_id: spec.probeId, kind: failure.kind, message: failure.message });
+      } else if (failure && routing === "escalate") {
+        await ctx.autonomy(`ESCALATE provider authentication failure on probe ${spec.probeId}: ${failure.message}`);
+      }
       await ctx.events.append("PROVIDER_FAILURE", {
         probe_id: spec.probeId,
         role: "executor",
         status: executorResult.status,
         error: clipMiddle(executorResult.error ?? "unknown", 400),
+        ...(failure ? { kind: failure.kind, routing } : {}),
       });
       await ctx.events.append("EXECUTOR_REPORT", { probe_id: spec.probeId, outcome: `error:${executorResult.status}` });
       await ctx.frontier.setStatus(spec.frontierNodeId ?? spec.probeId, "parked", { dead_reason: `executor ${executorResult.status}` });
@@ -290,17 +325,13 @@ export async function dispatchProbe(ctx: RunCtx, spec: ProbeSpec): Promise<Probe
       ],
     );
 
-    const auditorResult = await (ctx.adapters.auditor ?? ctx.adapters.secondary).runEpisode(auditorPrompt.text, { cwd: ctx.workspace, env: {} }, {
+    // Premium auditor lane (docs/two-lane-design.md): a tool-less reviewer on any
+    // provider — logged, but never priced with GLM rates.
+    const auditorAdapter = ctx.adapters.auditor ?? ctx.adapters.secondary;
+    const auditorResult = await auditorAdapter.runEpisode(auditorPrompt.text, { cwd: ctx.workspace, env: {} }, {
       max_duration_seconds: cfg.horizon.mea.adjudicator_budget_s,
     });
-    const auditUsage = (auditorResult.metadata["usage"] ?? {}) as Record<string, number>;
-    await ctx.events.append("MODEL_CALL", {
-      model: String(auditorResult.metadata["model"] ?? ctx.adapters.secondary.name),
-      role: "auditor",
-      input_tokens: auditUsage["input_tokens"] ?? 0,
-      output_tokens: auditUsage["output_tokens"] ?? 0,
-      cached_tokens: auditUsage["cached_tokens"] ?? 0,
-    });
+    await recordModelCall(ctx, spec, "auditor", auditorResult, auditorAdapter.name, !isPremiumAdapter(auditorAdapter));
 
     const postSnapshot = guardReadonly ? await snapshotWorkspace(ctx.workspace, [path.join(ctx.runDir, "state")]) : null;
     const diff = preSnapshot && postSnapshot ? workspaceSnapshotDiff(preSnapshot, postSnapshot) : null;
@@ -431,6 +462,86 @@ function extractClaims(result: EpisodeResult): string[] {
   } catch {
     return [];
   }
+}
+
+/** MODEL_CALL audit event, plus — when the live governor is wired — a ledger
+ * entry (goal §6.1/§6.2). Usage is whatever the episode reported; the ledger is
+ * the only place spend is accounted, and it is persisted for the next start. */
+async function recordModelCall(
+  ctx: RunCtx,
+  spec: ProbeSpec,
+  role: "executor" | "auditor",
+  result: EpisodeResult,
+  fallbackModel: string,
+  priced = true,
+): Promise<void> {
+  await accountModelCall({
+    events: ctx.events,
+    runId: ctx.runId,
+    governor: ctx.governor,
+    ledgerFile: ctx.ledgerFile,
+    probeId: spec.probeId,
+    role,
+    result,
+    fallbackModel,
+    probeClass: spec.probeClass,
+    priced,
+  });
+}
+
+/** Account one model call (goal §6.1): MODEL_CALL always; BUDGET_LEDGER + the
+ * persisted ledger entry only on the GLM lane (a governor is present and the
+ * call is priced). Used for probe rounds and for the intake expansion. */
+export async function accountModelCall(args: {
+  events: EventLog;
+  runId: string;
+  governor: BudgetGovernor | null | undefined;
+  ledgerFile: string | null | undefined;
+  probeId: string;
+  role: "planner" | "executor" | "auditor";
+  result: EpisodeResult;
+  fallbackModel: string;
+  probeClass?: string;
+  /** false ⇒ premium lane: logged in its own tokens, never converted to PEC. */
+  priced: boolean;
+}): Promise<void> {
+  const usage = (args.result.metadata["usage"] ?? {}) as Record<string, number>;
+  const model = String(args.result.metadata["model"] ?? args.fallbackModel);
+  const inputTokens = Number(usage["input_tokens"] ?? 0);
+  const outputTokens = Number(usage["output_tokens"] ?? 0);
+  const cachedTokens = Number(usage["cached_tokens"] ?? 0);
+  const governor = args.governor;
+  // Mock run on the GLM lane: nothing was spent, so there is nothing to account.
+  if (!governor && args.priced) return;
+  await args.events.append("MODEL_CALL", {
+    model,
+    role: args.role,
+    input_tokens: inputTokens,
+    output_tokens: outputTokens,
+    cached_tokens: cachedTokens,
+    lane: args.priced ? "glm" : "premium",
+  });
+  if (!governor || !args.priced) return;
+  const { billed, pec, entry } = governor.recordCall(
+    args.runId,
+    model,
+    args.role,
+    { model, input_tokens: inputTokens, cached_tokens: cachedTokens, output_tokens: outputTokens },
+    new Date(),
+    args.probeClass,
+  );
+  if (args.ledgerFile) appendLedgerEntry(args.ledgerFile, entry);
+  await args.events.append("BUDGET_LEDGER", {
+    probe_id: args.probeId,
+    role: args.role,
+    model,
+    input_tokens: inputTokens,
+    cached_tokens: cachedTokens,
+    output_tokens: outputTokens,
+    billed_credits: Math.round(billed * 10_000) / 10_000,
+    pec: Math.round(pec * 10_000) / 10_000,
+    time_multiplier: entry.time_multiplier,
+  });
 }
 
 /** Executor claims must map to the acceptance ids the director assigned to

@@ -14,17 +14,20 @@ import { safeRunDir } from "../orchestrator/run-boundary.ts";
 import { ControlBus } from "../orchestrator/control-bus.ts";
 import { ClaimStore } from "../orchestrator/claims.ts";
 import { KnowledgeStore } from "../graph/knowledge.ts";
-import { FrontierStore } from "../frontier/frontier.ts";
+import { FrontierStore, type FrontierNode } from "../frontier/frontier.ts";
 import { TaskStateStore, initTaskStateFile } from "../mea/task-state.ts";
 import { makeProvisionalBrief, type ProvisionalBrief } from "../intake/brief.ts";
-import { runExpansion, writeIntakeFiles } from "../intake/expand.ts";
-import { dispatchProbe, type ProbeOutcome, type ProbeSpec } from "../mea/loop.ts";
-import type { AgentAdapter } from "../models/adapter.ts";
+import { runExpansion, writeIntakeFiles, fallbackExpansion, type ExpansionOutput } from "../intake/expand.ts";
+import { dispatchProbe, accountModelCall, type ProbeOutcome, type ProbeSpec } from "../mea/loop.ts";
+import { isPremiumAdapter, type AgentAdapter } from "../models/adapter.ts";
 import type { Contract } from "../mea/types.ts";
 import { writeAtomic } from "../mea/types.ts";
 import { makeAutonomyLogger } from "../orchestrator/run-context.ts";
 import { guardEnabled } from "../config.ts";
 import { nextWindowBoundary, peakStatusNow } from "../budget/window.ts";
+import { BudgetGovernor } from "../budget/governor.ts";
+import { OffpeakScheduler, type ProbeClass } from "../budget/offpeak-scheduler.ts";
+import { readLedgerEntries } from "../budget/ledger-file.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -56,18 +59,51 @@ interface RunState {
   paused: boolean;
   stopping: boolean;
   inflight: Promise<unknown> | null;
+  /** Per-run off-peak scheduler (goal §6.8); null ⇒ every probe dispatches now. */
+  scheduler: OffpeakScheduler | null;
+  /** Probe rounds in flight, by probe class (scheduling context, goal §6.8). */
+  runningByClass: Record<ProbeClass, number>;
+  drainTimer: NodeJS.Timeout | null;
+}
+
+export interface RunServiceOptions {
+  runsRoot?: string;
+  /** Live budget governor shared by every run (goal §6) — used when a global
+   * daily cap is configured. Omit in mock mode: no ledger, no cap. */
+  governor?: BudgetGovernor | null;
+  /** Per-run governor — used when no global cap is configured, so the default
+   * envelope's per-run budget_cap_pec is the cap. */
+  governorForRun?: ((runId: string) => BudgetGovernor) | null;
+  /** Per-run off-peak scheduler factory (goal §6.8). Omit ⇒ every probe
+   * dispatches immediately. */
+  scheduler?: ((runDir: string) => OffpeakScheduler) | null;
+  /** JSONL file the live ledger is persisted to (default:
+   * autonomy/usage-ledger.jsonl under the harness root). null disables it. */
+  ledgerFile?: string | null;
 }
 
 export class RunService {
   private readonly runs = new Map<string, RunState>();
   private readonly runsRoot: string;
+  private readonly runGovernors = new Map<string, BudgetGovernor>();
+  private readonly opts: RunServiceOptions;
+  private readonly ledgerFile: string | null;
 
   constructor(
     private readonly cfg: Config,
     private readonly adapters: { primary: AgentAdapter; secondary: AgentAdapter; planner?: AgentAdapter; auditor?: AgentAdapter },
-    opts: { runsRoot?: string } = {},
+    opts: RunServiceOptions = {},
   ) {
+    this.opts = opts;
     this.runsRoot = opts.runsRoot ?? path.join(cfg.root, "runs");
+    this.ledgerFile = opts.ledgerFile === undefined ? path.join(cfg.root, "autonomy/usage-ledger.jsonl") : opts.ledgerFile;
+    // Ledger continuity across serve restarts (goal §6.1). Only the shared
+    // governor restores; per-run governors start with their run. The cap is
+    // daily, so only entries from the current Singapore day count again.
+    if (opts.governor && this.ledgerFile !== null) {
+      const dayStart = nextSgtMidnight(new Date()).getTime() - 86_400_000;
+      opts.governor.ledger.restore(readLedgerEntries(this.ledgerFile).filter((e) => new Date(e.ts).getTime() >= dayStart));
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -125,8 +161,14 @@ export class RunService {
       paused: false,
       stopping: false,
       inflight: null,
+      scheduler: this.opts.scheduler ? this.opts.scheduler(runDir) : null,
+      runningByClass: { critical: 0, cheap: 0, standard: 0, deferrable: 0 },
+      drainTimer: null,
     };
     this.runs.set(runId, state);
+    if (!this.opts.governor && this.opts.governorForRun) {
+      this.runGovernors.set(runId, this.opts.governorForRun(runId));
+    }
 
     // Expansion runs immediately after the ack (goal §2.2), async.
     const expansion = this.expandAndDispatch(runId);
@@ -212,12 +254,47 @@ export class RunService {
       workspace_kind: brief.workspace_kind,
     });
 
-    // Planner lane: premium planner when configured, else the primary model.
-    const { output, degraded } = await runExpansion(this.adapters.planner ?? this.adapters.primary, brief, {
-      repairCalls: this.cfg.horizon.intake.repair_calls,
-    });
+    // Planner lane: premium planner when configured, else the GLM lane in plan
+    // mode. The expansion is a live run's first model call, so it is accounted
+    // like every other (goal §6.1) — and never made while the budget is
+    // EXHAUSTED (§6.3: quota halts dispatch; the degraded path is not a failure).
+    const planner = this.adapters.planner ?? this.adapters.primary;
+    const governor = this.governorFor(runId);
+    let output: ExpansionOutput;
+    let degraded: boolean;
+    let degradedReason = "expansion failed validation after repair; provisional brief used";
+    const snapshot = governor?.snapshot(new Date(), null);
+    if (snapshot && snapshot.state === "EXHAUSTED") {
+      await state.events.append("BUDGET_EXHAUSTED", {
+        probe_id: "expansion",
+        pec_spent: Math.round(snapshot.pec_spent * 100) / 100,
+        pec_cap: snapshot.pec_cap,
+      });
+      output = fallbackExpansion(brief);
+      degraded = true;
+      degradedReason = "budget EXHAUSTED at intake — no planner call was made; provisional brief used";
+    } else {
+      const expanded = await runExpansion(planner, brief, {
+        repairCalls: this.cfg.horizon.intake.repair_calls,
+        onModelCall: (result, adapter) =>
+          accountModelCall({
+            events: state.events,
+            runId,
+            governor,
+            ledgerFile: this.ledgerFile,
+            probeId: "expansion",
+            role: "planner",
+            result,
+            fallbackModel: adapter.name,
+            probeClass: "critical",
+            priced: !isPremiumAdapter(adapter),
+          }),
+      });
+      output = expanded.output;
+      degraded = expanded.degraded;
+    }
     if (degraded) {
-      await state.events.append("INTAKE_DEGRADED", { reason: "expansion failed validation after repair; provisional brief used" });
+      await state.events.append("INTAKE_DEGRADED", { reason: degradedReason });
     }
     const receivedAt = brief.received_at;
     const { contractSha256, contract } = await writeIntakeFiles(state.runDir, brief, output, receivedAt);
@@ -274,14 +351,7 @@ export class RunService {
       if (state.stopRequested || state.paused) break;
       const node = (await state.frontier.load()).nodes.find((n) => n.id === probeId);
       if (!node) continue;
-      const spec: ProbeSpec = {
-        probeId: probeId,
-        goal: node.title,
-        probeClass: "deferrable",
-        anchorKnowledgeId: source.node.id,
-        frontierNodeId: probeId,
-      };
-      await dispatchProbe(this.ctx(runId, state), spec);
+      await this.dispatchScheduled(runId, state, this.specForNode(state, node));
     }
     await this.writeHandoff(runId);
     return { degraded };
@@ -308,6 +378,9 @@ export class RunService {
       adapters: this.adapters,
       isStopped: () => state.stopRequested,
       isPaused: () => state.paused,
+      governor: this.governorFor(runId),
+      scheduler: state.scheduler,
+      ledgerFile: this.ledgerFile,
       contract: state.contract ?? state.brief.provisional_contract,
       autonomy: this.autonomy.bind(this),
     };
@@ -335,14 +408,10 @@ export class RunService {
       updated_at: now.toISOString(),
       current_subgoal: state.contract?.objective ?? state.brief.text,
       last_adjudicated: lastAdjudicated(state),
-      budget: {
-        state: "AMPLE",
-        note: "phase-1: live budget governor lands with the budget phase",
-        peak_or_offpeak: peakStatusNow(now, this.cfg.rateCalendar),
-      },
+      budget: this.budgetSummary(runId, now),
       next_window: boundary,
       escalations: [] as string[],
-      offpeak_queue_depth: 0,
+      offpeak_queue_depth: state.scheduler?.queueDepth() ?? 0,
       stop_requested: state.stopRequested,
       task_state: {
         total: records.length,
@@ -360,7 +429,7 @@ export class RunService {
         ``,
         `- Current subgoal: ${handoff.current_subgoal}`,
         `- Last adjudicated: ${handoff.last_adjudicated}`,
-        `- Budget: ${handoff.budget.state} (${handoff.budget.peak_or_offpeak.label}); next window: ${boundary.label} at ${boundary.at_sgt} Asia/Singapore`,
+        `- Budget: ${handoff.budget.state} (${handoff.budget.peak_or_offpeak.label})${budgetSuffix(handoff.budget)}; next window: ${boundary.label} at ${boundary.at_sgt} Asia/Singapore`,
         `- What's next: ${records.some((r) => r.status === "pending") ? "dispatch probes against pending records" : "await successor policy"}`,
         `- Open escalations: ${handoff.escalations.length}`,
       ].join("\n") + "\n",
@@ -377,13 +446,13 @@ export class RunService {
         const handoff = JSON.parse(await fsp.readFile(this.runDirFor(runId) + "/state/handoff.json", "utf8")) as {
           current_subgoal: string;
           last_adjudicated: string;
-          budget: { state: string; peak_or_offpeak: { label: string } };
+          budget: { state: string; peak_or_offpeak: { label: string }; pec_spent?: number; pec_cap?: number };
           next_window: { label: string; at_sgt: string };
         };
         return [
           `Subgoal: ${handoff.current_subgoal}`,
           `Last adjudicated: ${handoff.last_adjudicated}`,
-          `Budget: ${handoff.budget.state} (${handoff.budget.peak_or_offpeak.label})`,
+          `Budget: ${handoff.budget.state} (${handoff.budget.peak_or_offpeak.label})${budgetSuffix(handoff.budget)}`,
           `Next window: ${handoff.next_window.label} at ${handoff.next_window.at_sgt} Asia/Singapore`,
         ];
       } catch {
@@ -391,21 +460,24 @@ export class RunService {
       }
     }
     await state.expansionDone;
-    const boundary = nextWindowBoundary(new Date(), this.cfg.rateCalendar);
+    const now = new Date();
+    const boundary = nextWindowBoundary(now, this.cfg.rateCalendar);
     const records = state.taskState.records;
+    const budget = this.budgetSummary(runId, now);
+    const deferred = state.scheduler?.queueDepth() ?? 0;
+    const pending = records.filter((r) => r.status === "pending").length;
+    const blocked = records.filter((r) => r.status === "blocked").length;
     const lines = [
       `Subgoal: ${state.contract?.objective ?? state.brief.text}`,
       `Last adjudicated: ${lastAdjudicated(state)}`,
-      `Budget: AMPLE (${peakStatusNow(new Date(), this.cfg.rateCalendar).label}); ${boundary.label} at ${boundary.at_sgt} Asia/Singapore`,
+      `Budget: ${budget.state} (${budget.peak_or_offpeak.label})${budgetSuffix(budget)}; ${boundary.label} at ${boundary.at_sgt} Asia/Singapore`,
     ];
     if (state.stopRequested) {
-      lines.push(
-        `Run is stopped. ${records.filter((r) => r.status === "pending").length} pending record(s) cancelled with it.`,
-      );
+      lines.push(`Run is stopped. ${pending} pending record(s) cancelled with it.`);
+    } else if (deferred > 0) {
+      lines.push(`Next: ${deferred} probe(s) deferred to the next off-peak window; ${pending} pending record(s); ${blocked} blocked`);
     } else {
-      lines.push(
-        `Next: ${records.filter((r) => r.status === "pending").length} pending record(s) to dispatch; ${records.filter((r) => r.status === "blocked").length} blocked`,
-      );
+      lines.push(`Next: ${pending} pending record(s) to dispatch; ${blocked} blocked`);
     }
     return lines;
   }
@@ -420,6 +492,13 @@ export class RunService {
     const command = await state.control.push("stop", by, { reason });
     state.stopRequested = true;
     state.stopping = true;
+    if (state.drainTimer) {
+      clearTimeout(state.drainTimer);
+      state.drainTimer = null;
+    }
+    // Off-peak deferrals die with the run: the queue file keeps the history.
+    const deferred = state.scheduler?.queueDepth() ?? 0;
+    state.scheduler?.clear();
     await state.events.append("CONTROL_COMMAND", { command: "stop", revision: command.revision, by });
     // §1.1: halt dispatch promptly, then fence in-flight work. The worker
     // observes stopRequested between stages; give it up to 30s to settle so
@@ -439,6 +518,7 @@ export class RunService {
       `- Reason: ${reason} (by ${by})`,
       `- Objective: ${state.contract?.objective ?? state.brief.text}`,
       `- Records: ${records.filter((r) => r.status === "completed").length} completed / ${records.length} total`,
+      ...(deferred > 0 ? [`- Off-peak deferrals cancelled: ${deferred}`] : []),
       `- Answered from audited task state only (goal §3.3).`,
     ].join("\n") + "\n";
     await writeAtomic(path.join(runDir, "final-report.md"), summary);
@@ -465,6 +545,174 @@ export class RunService {
     await state.events.append("CONTROL_COMMAND", { command: "resume", revision: command.revision, by });
     await state.events.append("RESUMED", { by });
     await state.events.append("CONTROL_RECEIPT", { command: "resume", revision: command.revision, status: "applied" });
+    // Anything deferred while paused gets a fresh scheduling decision now.
+    if ((state.scheduler?.queueDepth() ?? 0) > 0) this.drainDeferredSoon(runId);
+  }
+
+  // -------------------------------------------------------------------------
+  // Live budget + off-peak scheduling (goal §6.3, §6.8) — inert in mock mode
+  // -------------------------------------------------------------------------
+
+  private governorFor(runId: string): BudgetGovernor | null {
+    return this.opts.governor ?? this.runGovernors.get(runId) ?? null;
+  }
+
+  /** What handoff/status say about spend: computed from the ledger when a
+   * governor is wired; the phase-1 label otherwise. */
+  private budgetSummary(runId: string, now: Date): BudgetSummary {
+    const governor = this.governorFor(runId);
+    const peakOrOffpeak = peakStatusNow(now, this.cfg.rateCalendar);
+    if (!governor) {
+      return {
+        state: "AMPLE",
+        state_source: "label",
+        note: "mock adapter: no model calls, no plan spend; governor not wired",
+        peak_or_offpeak: peakOrOffpeak,
+      };
+    }
+    const snapshot = governor.snapshot(now, nextSgtMidnight(now));
+    return {
+      state: snapshot.state,
+      state_source: snapshot.state_source,
+      note: "computed from the usage ledger (goal §6.3)",
+      pec_spent: round2(snapshot.pec_spent),
+      pec_cap: Number.isFinite(snapshot.pec_cap) ? round2(snapshot.pec_cap) : undefined,
+      burn_per_minute: round2(snapshot.burn_per_minute),
+      peak_or_offpeak: peakOrOffpeak,
+    };
+  }
+
+  /** Queued (deferred) probes for a run — 0 without a scheduler. */
+  deferredCount(runId: string): number {
+    return this.runs.get(runId)?.scheduler?.queueDepth() ?? 0;
+  }
+
+  /** GET /budget view (goal §6.3): one row per governor. */
+  budgetSnapshot(now = new Date()) {
+    if (!this.opts.governor && !this.opts.governorForRun) {
+      return { mode: "mock" as const, note: "no governor wired (mock adapter): no model calls, no plan spend" };
+    }
+    const governors = [
+      ...(this.opts.governor ? [{ run_id: "*", governor: this.opts.governor }] : []),
+      ...[...this.runGovernors.entries()].map(([run_id, governor]) => ({ run_id, governor })),
+    ];
+    const resetAt = nextSgtMidnight(now);
+    return {
+      mode: "live" as const,
+      peak_or_offpeak: peakStatusNow(now, this.cfg.rateCalendar),
+      next_window: nextWindowBoundary(now, this.cfg.rateCalendar),
+      runs: governors.map(({ run_id, governor }) => ({ run_id, ...governor.snapshot(now, resetAt) })),
+      ledger_entries: governors.reduce((n, g) => n + g.governor.ledger.all().length, 0),
+    };
+  }
+
+  private specForNode(state: RunState, node: FrontierNode): ProbeSpec {
+    return {
+      probeId: node.id,
+      goal: node.title,
+      probeClass: node.probe_class ?? "deferrable",
+      anchorKnowledgeId: node.anchor?.knowledge_node_id ?? "",
+      frontierNodeId: node.id,
+    };
+  }
+
+  /** Gate-3 dispatch behind the off-peak scheduler (goal §6.8). A deferred
+   * probe is queued and re-decided when the window opens — nothing is lost. */
+  private async dispatchScheduled(runId: string, state: RunState, spec: ProbeSpec): Promise<ProbeOutcome> {
+    if (state.stopRequested) return skipped(probeIdOf(spec), "stop requested");
+    if (state.paused) {
+      this.scheduleDrain(runId, state, "paused");
+      return skipped(probeIdOf(spec), "run paused; probe re-decided on resume");
+    }
+    const now = new Date();
+    const scheduler = state.scheduler;
+    if (scheduler) {
+      const decision = scheduler.decide(spec.probeClass, now, {
+        runningByClass: state.runningByClass,
+        runOtherwiseIdle: Object.values(state.runningByClass).every((n) => n === 0),
+        deferredOldestTs: scheduler.items()[0]?.ts ?? null,
+      });
+      if (decision.action === "defer") {
+        const nextWindow = scheduler.nextBoundary(now);
+        await scheduler.defer({ probe_id: spec.probeId, probe_class: spec.probeClass, est_pec: 0, reason: decision.reason }, now);
+        await state.events.append("OFFPEAK_DEFERRED", {
+          probe_id: spec.probeId,
+          probe_class: spec.probeClass,
+          reason: decision.reason,
+          next_window: nextWindow,
+        });
+        this.scheduleDrain(runId, state, decision.reason);
+        return skipped(spec.probeId, `deferred to the ${nextWindow.label} window: ${decision.reason}`);
+      }
+      if (decision.action === "promote") {
+        scheduler.remove(spec.probeId);
+        // The policy promotes the highest-yield queued probe. If that is a
+        // different probe, run it now and queue this one in its place.
+        const top = scheduler.highestYieldDeferred();
+        if (top && top.probe_id !== spec.probeId) {
+          scheduler.remove(top.probe_id);
+          const topNode = (await state.frontier.load()).nodes.find((n) => n.id === top.probe_id);
+          if (topNode && topNode.status === "open") {
+            await scheduler.defer(
+              { probe_id: spec.probeId, probe_class: spec.probeClass, est_pec: 0, reason: `swapped for ${top.probe_id} (${decision.reason})` },
+              now,
+            );
+            await state.events.append("OFFPEAK_PROMOTED", { probe_id: top.probe_id, swapped_out: spec.probeId, reason: decision.reason });
+            await this.runProbe(runId, state, this.specForNode(state, topNode));
+            return skipped(spec.probeId, `deferred: swapped for ${top.probe_id}`);
+          }
+        }
+        await state.events.append("OFFPEAK_PROMOTED", { probe_id: spec.probeId, reason: decision.reason });
+      }
+    }
+    return this.runProbe(runId, state, spec);
+  }
+
+  private async runProbe(runId: string, state: RunState, spec: ProbeSpec): Promise<ProbeOutcome> {
+    state.runningByClass[spec.probeClass] += 1;
+    try {
+      return await dispatchProbe(this.ctx(runId, state), spec);
+    } finally {
+      state.runningByClass[spec.probeClass] -= 1;
+    }
+  }
+
+  /** Wake the run when the next off-peak window opens (or for a capacity retry). */
+  private scheduleDrain(runId: string, state: RunState, reason: string): void {
+    if (state.drainTimer || state.stopRequested || !state.scheduler) return;
+    const now = Date.now();
+    const boundary = new Date(state.scheduler.nextBoundary(new Date(now)).at).getTime();
+    const windowWait = !/max_parallel|paused/.test(reason);
+    const delayMs = windowWait ? Math.min(Math.max(boundary - now + 5_000, 1_000), 8 * 3_600_000) : 60_000;
+    const timer = setTimeout(() => {
+      state.drainTimer = null;
+      this.drainDeferredSoon(runId);
+    }, delayMs);
+    timer.unref?.();
+    state.drainTimer = timer;
+  }
+
+  private drainDeferredSoon(runId: string): void {
+    void this.drainDeferred(runId).catch((err) => {
+      void this.autonomy(`off-peak drain failed for ${runId}: ${err instanceof Error ? err.message : String(err)}`);
+    });
+  }
+
+  /** Re-decide every queued probe now. Public so resume — or a test — can force it. */
+  async drainDeferred(runId: string): Promise<number> {
+    const state = this.runs.get(runId);
+    if (!state?.scheduler || state.stopRequested) return 0;
+    let decided = 0;
+    for (const item of state.scheduler.items()) {
+      if (state.stopRequested) break;
+      state.scheduler.remove(item.probe_id);
+      const node = (await state.frontier.load()).nodes.find((n) => n.id === item.probe_id);
+      if (!node || node.status !== "open") continue;
+      decided += 1;
+      await this.dispatchScheduled(runId, state, this.specForNode(state, node));
+    }
+    await this.writeHandoff(runId);
+    return decided;
   }
 
   /** Human amendments apply immediately and stack on the immutable intake
@@ -538,6 +786,47 @@ function lastAdjudicated(state: RunState): string {
   } catch {
     return "none yet";
   }
+}
+
+// ---------------------------------------------------------------------------
+// Live budget rendering helpers
+// ---------------------------------------------------------------------------
+
+interface BudgetSummary {
+  state: string;
+  state_source: string;
+  note: string;
+  pec_spent?: number;
+  pec_cap?: number;
+  burn_per_minute?: number;
+  peak_or_offpeak: { is_peak: boolean; label: string };
+}
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+/** " — 12.3/5000 PEC" when spend is ledger-backed; nothing for the mock label. */
+function budgetSuffix(budget: { pec_spent?: number; pec_cap?: number }): string {
+  if (typeof budget.pec_spent !== "number") return "";
+  const cap = typeof budget.pec_cap === "number" && Number.isFinite(budget.pec_cap) ? `/${round2(budget.pec_cap)}` : "";
+  return ` — ${round2(budget.pec_spent)}${cap} PEC`;
+}
+
+function skipped(probeId: string, note: string): ProbeOutcome {
+  return { probe_id: probeId, verdict: "SKIPPED", completion: "blocked", integrity: "clean", contract_audit: "unknown", note };
+}
+
+function probeIdOf(spec: ProbeSpec): string {
+  return spec.probeId;
+}
+
+/** The governor's cap is daily: the next reset is the next Singapore midnight. */
+function nextSgtMidnight(now: Date): Date {
+  const SGT_OFFSET_MS = 8 * 3_600_000;
+  const shifted = now.getTime() + SGT_OFFSET_MS;
+  const sgtDayStart = Math.floor(shifted / 86_400_000) * 86_400_000;
+  return new Date(sgtDayStart + 86_400_000 - SGT_OFFSET_MS);
 }
 
 export function contractSha(contract: Contract): string {

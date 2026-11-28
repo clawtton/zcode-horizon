@@ -186,6 +186,7 @@ export function createServer(cfg: Config, service: RunService, opts: ApiServerOp
             now: now.toISOString(),
             peak_or_offpeak: peakStatusNow(now, cfg.rateCalendar),
             next_window: nextWindowBoundary(now, cfg.rateCalendar),
+            budget: service.budgetSnapshot(now),
           });
           return;
         }

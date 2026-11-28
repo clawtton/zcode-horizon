@@ -170,7 +170,8 @@
     "watchdog.out_of_envelope_escalate": "goal \u00a712.3 (more than 2 consecutive)",
     "toolchain.allowed_toolchains": "goal \u00a78 runner list",
     "models.premium": "goal \u00a75 role separation: higher-intelligence planner/reviewer lane is provider-agnostic (any OpenAI/Anthropic-compatible API); tool-less packets only; disabled by default pending operator opt-in and caps",
-    "sandbox.honeytokens": "goal \u00a711 honeytokens; default off on real project paths to avoid planting decoys in operator workspaces"
+    "sandbox.honeytokens": "goal \u00a711 honeytokens; default off on real project paths to avoid planting decoys in operator workspaces",
+    "models.zcode_live": "goal \u00a78 and \u00a76.8: live mode is the config switch models.mode=zcode-live; every episode is a headless ZCode session (spends plan quota), accounted in the PEC ledger by the budget governor; offpeak_defer queues deferrable probes through the Mon-Fri 14:00-18:00 SGT peak windows (Z.ai docs/devpack/overview: off-peak bills 0.5x); provider files hold the coding-plan API key and never enter git"
   },
   "models": {
     "mode": "mock",
@@ -191,8 +192,13 @@
     "zcode_live": {
       "bin": "zcode",
       "provider_config_file": "",
+      "adjudicator_provider_config_file": "",
+      "executor_mode": "yolo",
+      "adjudicator_mode": "plan",
+      "disallowed_tools": "AskUserQuestion EnterPlanMode ExitPlanMode",
       "credential_secret_file": "",
-      "data_base_root": ""
+      "data_base_root": "",
+      "offpeak_defer": true
     }
   }
 }

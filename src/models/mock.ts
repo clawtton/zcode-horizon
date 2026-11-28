@@ -1,4 +1,4 @@
-// Mock model adapter — every completion gate except `--live` runs against this
+// Mock model adapter — every completion gate except live mode runs against this
 // adapter offline with zero subscription spend (goal-v3 §15).
 //
 // Behavior is driven by an ordered script; unmatched calls fall back to

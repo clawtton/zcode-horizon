@@ -85,6 +85,75 @@ docker exec <bot-computer-container> \
 
 ---
 
+## 1b. Turn on live mode (optional — spends plan quota; do this after §4 passes on mock)
+
+Everything above runs the **mock adapter**: the harness goes through the motions, makes no
+model calls and spends nothing. Live mode is one config switch with real prerequisites, and the
+harness preflights every one of them before it will start — a missing piece exits non-zero
+naming it, never a silent fallback to mock.
+
+On the machine that runs `serve` (the container from §1, or a native checkout under the
+`horizon` user with `deploy/zcode-horizon.service`):
+
+1. **The headless ZCode CLI on PATH** — `zcode --version` must print a version. Its runtime is
+   Node 24.14 (zai-org/ZCode `mise.toml`), so build it from source (`pnpm install
+   --frozen-lockfile && pnpm --filter @zcode/cli... build`, then `node
+   apps/zcode-cli/packages/cli/dist/zcode.cjs --version`) or build the single-binary SEA
+   (`pnpm --filter @zcode/cli sea --target linux-x64`, which embeds Node). A plain `node:22`
+   container cannot run the Node bundle, and a desktop-app `zcode` binary does not answer `-p`
+   (that is what the upstream pilot hit). Point `models.zcode_live.bin` at the absolute path
+   (or set `HORIZON_ZCODE_BIN`).
+2. **Two provider configs holding the coding-plan API key**, never committed, `chmod 600`:
+   `secrets/zcode-provider-executor.json` (default model glm-5.4) and
+   `secrets/zcode-provider-adjudicator.json` (default model glm-5.3). ZCode writes
+   `~/.zcode/v2/provider_config.json` when you pick "Use API Key" / "Use Subscription" under
+   Settings → Providers; copy it and change `defaultModelSelection.modelId` for the second
+   file. The CLI has no `--model` flag and every session runs under an isolated HOME, so these
+   files are the only auth a session ever sees.
+3. Flip the switch in `config/horizon.config.json` (relative paths resolve against the
+   harness root) and restart `serve` — the `docker run` line in §1 (in an image that has ZCode
+   installed) or `systemctl restart zcode-horizon` for the unit:
+
+```jsonc
+"models": {
+  "mode": "zcode-live",
+  "zcode_live": {
+    "bin": "/opt/zcode/zcode",                                  // optional if on PATH
+    "provider_config_file": "secrets/zcode-provider-executor.json",
+    "adjudicator_provider_config_file": "secrets/zcode-provider-adjudicator.json",
+    "offpeak_defer": true                                        // default; --no-defer for a one-off
+  }
+}
+```
+
+Then look for three banner lines in the log:
+
+```
+ADAPTER: live — zcode <version> (<bin>); executor yolo on glm-5.4, adjudicator plan on glm-5.3, planner plan on glm-5.4.
+BUDGET: governor on — per-run cap 5000 PEC (envelope budget_cap_pec); ledger persisted to autonomy/usage-ledger.jsonl.
+OFF-PEAK: deferral on — <peak|off-peak> now; peak_idle_policy=allow_standard.
+```
+
+From the bot side a real run shows the same three facts in status:
+
+```
+Budget: AMPLE (off-peak) — 41.2/5000 PEC; peak window opens at 2026-11-30 14:00 SGT Asia/Singapore
+Next: 2 probe(s) deferred to the next off-peak window; 4 pending record(s); 0 blocked
+```
+
+`python3 <bridge> "<objective>"` → the run id; `python3 <bridge> status <run_id>` → these
+lines; `horizon budget` on the host sums the ledger (`autonomy/usage-ledger.jsonl`) by run and
+shows the configured mode. Caps: `budget.global_daily_cap_pec` (null = per-run
+`budget_cap_pec` instead). To stop spending: set `models.mode` back to `"mock"` and restart, or
+`POST /stop-all`. Deferral off for one process: `serve --no-defer`.
+
+The first live run **is** the live test: everything below was verified offline against a
+stand-in CLI (`tests/live-mode.test.ts`), never against the real one. Check `state/events.jsonl`
+for `MODEL_CALL` rows whose `model` is a real model name and `BUDGET_LEDGER` rows with positive
+`pec`, and compare `autonomy/usage-ledger.jsonl` with the provider's own usage page.
+
+---
+
 ## 2. Install the bridge on the bot's computer
 
 The bridge is the bot's hands: a stdlib-only Python client that HMAC-signs and
@@ -132,8 +201,8 @@ report its audited state. You never improvise around it.
 
 HOW TO CALL THE HARNESS (terminal on YOUR computer — the bridge is installed):
 BR=/home/rakazo/zcode-horizon-bridge/horizon-bridge.py
-- Start a run:  python3 $BR "<user objective verbatim>"
-    → prints {"run_id": ..., "status_lines": [...]} — relay both to chat verbatim.
+- Start a run:  python3 $BR "<user objective verbatim>"  → prints {"run_id": ...}
+    then `python3 $BR status <run_id>` → status_lines; relay run id + lines verbatim.
 - Status:       python3 $BR status <run_id>
 - Stop:         python3 $BR stop <run_id>
 - Amend:        python3 $BR amend <run_id> <text>

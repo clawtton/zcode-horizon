@@ -75,6 +75,78 @@ npx tsx src/orchestrator/cli.ts simulate --hours 10 --start "Mon 10:00 Asia/Sing
 npx playwright test                                              # *e2e suite
 ```
 
+## Live mode (`models.mode = "zcode-live"`) — real ZCode episodes, budget-capped, off-peak aware
+
+The execution mode is a **config switch, not a flag**: `config/horizon.config.json` →
+`models.mode`. `mock` (default) keeps every offline gate at zero model spend, and the startup
+banner says so. `zcode-live` makes every planner/executor/adjudicator episode a headless ZCode
+CLI session (`zcode -p … --mode yolo|plan --output-format stream-json --disallowed-tools
+"AskUserQuestion EnterPlanMode ExitPlanMode" --no-color`), each in an isolated HOME, and brings
+three things that were dry-run-only into the run loop:
+
+- **Budget governor (goal §6)**: every `MODEL_CALL` is priced into the PEC ledger
+  (`BUDGET_LEDGER` events, persisted to `autonomy/usage-ledger.jsonl`). The cap is
+  `budget.global_daily_cap_pec` if set (one governor shared by all runs), else the default
+  envelope's `budget_cap_pec` per run. `EXHAUSTED` halts dispatch and parks the probe —
+  quota is never a probe failure (§8). Status/handoff show `Budget: <state> (<peak|off-peak>)
+  — <spent>/<cap> PEC`. The intake expansion is accounted the same way (it is a live run's
+  first model call: `probe_id: expansion`, `role: planner`) and is not made at all while the
+  budget is `EXHAUSTED` — the provisional brief is used and `INTAKE_DEGRADED` says why.
+- **Off-peak deferral (goal §6.8)**: `deferrable` probes are queued (`OFFPEAK_DEFERRED`,
+  `state/offpeak-queue.jsonl`) until the next off-peak window; the run drains them when it
+  opens. `budget.peak_idle_policy` (`allow_standard` default) promotes the highest-yield
+  queued probe on an idle step so a peak-hour run never starves. `models.zcode_live.offpeak_defer`
+  (default on) is the switch; `--no-defer` / `--defer` override it for one process (`--defer`
+  is also how the offline gates exercise the deferral path on the mock).
+- **Provider failures (goal §8)**: classified — quota ⇒ governor `EXHAUSTED`, auth ⇒
+  escalation, rate-limit/network ⇒ retry.
+
+The **premium lane** (`models.premium`, [docs/two-lane-design.md](./docs/two-lane-design.md))
+overlays the planner/auditor roles in either mode. Its calls are logged as `MODEL_CALL` with
+`lane=premium` and never converted to PEC: the GLM rate calendar does not describe another
+provider's spend.
+
+The stream parser accepts both result-record conventions: the CLI's current
+`{type:"result", response, usage:{inputTokens,…}, projection}` and the Claude-Code-style
+`{type:"result", result, is_error, usage:{input_tokens,…}}`; usage source is recorded in
+episode metadata (`usage_source`) so the ledger's confidence is auditable.
+
+Requirements (all preflighted before anything spends; a failure exits non-zero naming the
+missing piece — live mode never falls back to mock silently):
+
+1. The headless ZCode CLI for the user that runs `serve` (`zcode --version` must exit 0).
+   Override with `models.zcode_live.bin`, `--zcode-bin` or `HORIZON_ZCODE_BIN`. Its runtime is
+   Node 24.14 — build it from zai-org/ZCode (`pnpm install --frozen-lockfile &&
+   pnpm --filter @zcode/cli... build`, then `node apps/zcode-cli/packages/cli/dist/zcode.cjs`)
+   or build the single-binary SEA (`pnpm --filter @zcode/cli sea --target linux-x64`, which
+   embeds Node). A `node:22` container cannot run the Node bundle. A desktop-app `zcode`
+   binary does not answer `-p`. Sessions get a scrubbed env, so a bare name is resolved to an
+   absolute path first.
+2. A ZCode personal provider config carrying the coding-plan API key — for the executor
+   (`models.zcode_live.provider_config_file`, `--executor-provider` or
+   `HORIZON_ZCODE_PROVIDER_CONFIG_FILE`) and, to run the adjudicator on the other model, a
+   second one (`models.zcode_live.adjudicator_provider_config_file`, `--adjudicator-provider`
+   or `HORIZON_ZCODE_ADJUDICATOR_PROVIDER_CONFIG_FILE`; the CLI has no `--model` flag).
+   Relative paths resolve against the harness root. Every session runs under an isolated
+   HOME, so a host login is invisible to it.
+3. `models.zcode_live.executor_mode` / `adjudicator_mode` default to `yolo` / `plan`; without
+   a premium planner the GLM planner runs in `plan` mode, so it can never mutate the workspace.
+
+```jsonc
+// config/horizon.config.json
+{ "models": { "mode": "zcode-live",
+  "zcode_live": { "provider_config_file": "secrets/zcode-provider-executor.json",
+                  "adjudicator_provider_config_file": "secrets/zcode-provider-adjudicator.json" } } }
+```
+
+```bash
+npx tsx src/orchestrator/cli.ts serve --port 8790 --host 0.0.0.0
+# ADAPTER: live — zcode <version> (<bin>); executor yolo on glm-5.4, adjudicator plan on glm-5.3, planner plan on glm-5.4.
+# BUDGET: governor on — per-run cap 5000 PEC (envelope budget_cap_pec); ledger persisted to autonomy/usage-ledger.jsonl.
+# OFF-PEAK: deferral on — off-peak now (off-peak); peak_idle_policy=allow_standard.
+npx tsx src/orchestrator/cli.ts budget      # ledger totals, caps, current window, config mode
+```
+
 ## Serve + use the HTTP API
 
 ```bash
@@ -181,9 +253,9 @@ Host candidates tried in order: `zcode-horizon` (container DNS), `172.20.0.1`,
 | MEA loop, contracts, task state, events, claims, control bus | **implemented** (offline mock adapter) |
 | HTTP API, CLI, Rakazo bridge, status/stop/amend | **implemented** (mock execution; bridge verified end-to-end) |
 | Premium planner/reviewer lane (any OpenAI/Anthropic-compatible API) | **implemented, offline-tested** — `models.premium`; fails closed without a key |
-| ZCode live adapter (`models.mode=zcode-live`) | **implemented, NOT live-verified** — this build's `zcode` binary is the desktop app; `-p` produced no stream-json pilot output |
+| ZCode live adapter (`models.mode=zcode-live`) | **wired into the run loop, NOT live-verified** — matches the official CLI docs (zai-org/ZCode `apps/zcode-cli/docs/usage` 02/03/13) and is offline-tested against a stand-in CLI; the host's `zcode` binary is the desktop app (`-p` produced no stream-json pilot output), so no real episode has run yet |
 | Durable async worker, stop-fencing drain, startup resume | **partial** — stop fences in-flight rounds; dispatch is still intake-probes-only; no crash-recovery worker yet |
-| Off-peak scheduler, quota poller | **logic implemented**; not wired to the live dispatcher; handoff budget state is a placeholder |
+| Budget governor, off-peak scheduler | **wired into the live dispatcher** — ledger-backed `Budget:` line, deferrable probes queue at peak and drain when the window opens (offline-tested); the quota poller and a crash-recovery worker are still not wired |
 | Dry-run / simulate | regression coverage of helpers — **not** production-lifecycle proof (several sections assert fixtures) |
 | Benchmark + paper | one manually orchestrated case study (parity at 6.1× tokens); simulation is hypothetical |
 
@@ -225,4 +297,4 @@ Host candidates tried in order: `zcode-horizon` (container DNS), `172.20.0.1`,
 ## Version
 
 v0.1.1 — see the repo history for the gate-by-gate proof trail (gates 1–7 of the
-spec are reproducible offline; gate 8 `--live` is manual and spends plan quota).
+spec are reproducible offline; gate 8 (`models.mode="zcode-live"`) is manual and spends plan quota).

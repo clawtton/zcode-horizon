@@ -9,6 +9,8 @@ import type { TaskStateStore } from "../mea/task-state.ts";
 import type { KnowledgeStore } from "../graph/knowledge.ts";
 import type { FrontierStore } from "../frontier/frontier.ts";
 import type { AgentAdapter } from "../models/adapter.ts";
+import type { BudgetGovernor } from "../budget/governor.ts";
+import type { OffpeakScheduler } from "../budget/offpeak-scheduler.ts";
 import { appendAutonomyLine, appendEscalation } from "./autonomy.ts";
 
 export interface RunCtx {
@@ -25,6 +27,12 @@ export interface RunCtx {
   adapters: { primary: AgentAdapter; secondary: AgentAdapter; planner?: AgentAdapter; auditor?: AgentAdapter };
   isStopped: () => boolean;
   isPaused: () => boolean;
+  /** Live budget governor (goal §6); absent in mock mode ⇒ no ledger, no cap. */
+  governor?: BudgetGovernor | null;
+  /** Per-run off-peak scheduler (goal §6.8); absent ⇒ every probe dispatches now. */
+  scheduler?: OffpeakScheduler | null;
+  /** JSONL file live ledger entries are persisted to (goal §6.1); null ⇒ memory only. */
+  ledgerFile?: string | null;
   /** Contract after expansion; provisional before. */
   contract: unknown;
   /** §3.6 autonomy audit-trail append. */

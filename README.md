@@ -54,8 +54,8 @@ networking gotchas, the instruction template, and the two-side E2E verification)
 ## Implementation status (honest)
 
 - **Works offline, tested**: MEA loop on the mock adapter, signed API, CLI, Rakazo bridge, event/control/claims/checkpoint machinery, premium planner/reviewer lane (any OpenAI/Anthropic-compatible API — see [`docs/two-lane-design.md`](./docs/two-lane-design.md)).
-- **Implemented, not live-verified**: the ZCode adapter (this desktop build's `zcode` binary is not a headless CLI; `-p` produced no stream-json output in a pilot).
-- **Partial**: async durable dispatch (intake probes dispatch async; stop fences in-flight rounds; full crash-recovery worker pending), scheduler-to-dispatcher wiring, startup resume.
+- **Wired, not live-verified**: live mode (`models.mode="zcode-live"`) runs real ZCode episodes with the budget governor and off-peak deferral in the run loop — offline-tested against a stand-in CLI only; this build's `zcode` binary is the desktop app, not a headless CLI, so the first live run on the host is still the test.
+- **Partial**: async durable dispatch (intake probes dispatch async; stop fences in-flight rounds; full crash-recovery worker pending), startup resume.
 - The published case study was **manually orchestrated** (subagent tool, not the shipped runtime); see the paper's Errata.
 
 ## How a run works
@@ -167,8 +167,9 @@ npx tsx src/orchestrator/cli.ts simulate --hours 168 --fast            # gate 5b
 npx playwright test             # e2e: signed API, python bridge client, CLI status contract
 ```
 
-Gate 8 (`--live`) is manual by design: it spends plan quota and needs the real
-ZCode credential (`src/models/zcode.ts`).
+Gate 8 (live mode: `models.mode="zcode-live"` in `config/horizon.config.json`) is manual
+by design: it spends plan quota and needs the headless ZCode CLI plus a provider config
+(`src/models/zcode.ts`; see AGENTS.md → Live mode).
 
 ## Docs
 

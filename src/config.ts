@@ -130,10 +130,29 @@ const HorizonConfigFile = z.object({
         .default({ enabled: false }),
       zcode_live: z
         .object({
+          /** ZCode CLI binary (name on PATH or absolute path). */
           bin: z.string().default("zcode"),
+          /** ZCode personal provider config for executors (goal §8): written by
+           * `zcode login` / Settings → Providers → Use API Key, carrying the
+           * coding-plan key. Relative paths resolve against the harness root. */
           provider_config_file: z.string().default(""),
+          /** Same for the adjudicator — point it at a copy whose default model is
+           * the cheaper one (the CLI has no --model flag). Empty ⇒ the executor's. */
+          adjudicator_provider_config_file: z.string().default(""),
+          executor_mode: z.enum(["yolo", "plan"]).default("yolo"),
+          adjudicator_mode: z.enum(["yolo", "plan"]).default("plan"),
+          /** Space-separated ZCode tools an episode may not call. null ⇒ the
+           * adapter default (interactive tools). */
+          disallowed_tools: z.string().nullable().default(null),
+          /** Optional: a file the ZCode build reads via ZCODE_CREDENTIAL_SECRET_FILE
+           * (official CLI: not required for API-key provider configs). */
           credential_secret_file: z.string().default(""),
+          /** Per-session ZCode data dirs are created under this root (empty ⇒
+           * <root>/state/zcode-sessions). */
           data_base_root: z.string().default(""),
+          /** Defer deferrable probes during peak windows (goal §6.8) — the
+           * off-peak credit discount applied to real dispatch. */
+          offpeak_defer: z.boolean().default(true),
         })
         .default({}),
     })

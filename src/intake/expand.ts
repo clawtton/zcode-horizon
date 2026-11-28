@@ -9,7 +9,7 @@
 import { z } from "zod";
 import type { AgentAdapter, EpisodeEnv } from "../models/adapter.ts";
 import { roleHeader } from "../models/adapter.ts";
-import { ContractSchema, writeAtomic, type Contract } from "../mea/types.ts";
+import { ContractSchema, writeAtomic, type Contract, type EpisodeResult } from "../mea/types.ts";
 import { makeProvisionalContract } from "../objective/contract.ts";
 import type { ProvisionalBrief } from "./brief.ts";
 
@@ -69,7 +69,12 @@ export class ExpansionError extends Error {}
 export async function runExpansion(
   adapter: AgentAdapter,
   brief: ProvisionalBrief,
-  opts: { repairCalls?: number; budgetSeconds?: number } = {},
+  opts: {
+    repairCalls?: number;
+    budgetSeconds?: number;
+    /** Called after every planner episode — live runs account it (goal §6.1). */
+    onModelCall?: (result: EpisodeResult, adapter: AgentAdapter) => Promise<void>;
+  } = {},
 ): Promise<{ output: ExpansionOutput; degraded: boolean; repairCallsUsed: number }> {
   const budget = { max_duration_seconds: opts.budgetSeconds ?? 300 };
   const env: EpisodeEnv = { cwd: brief.workspace, env: {} };
@@ -82,6 +87,7 @@ export async function runExpansion(
     const callPrompt =
       attempt === 0 ? prompt : `${prompt}\n\nPREVIOUS OUTPUT FAILED VALIDATION:\n${lastError}\nReturn valid JSON only.`;
     const result = await adapter.runEpisode(callPrompt, env, budget);
+    if (opts.onModelCall) await opts.onModelCall(result, adapter);
     if (result.status !== "done") {
       lastError = `episode status ${result.status}: ${result.error ?? ""}`;
       continue;
@@ -116,7 +122,7 @@ function padAmbiguities(existing: string[]): string[] {
   return [...existing, ...fillers].slice(0, 3);
 }
 
-function fallbackExpansion(brief: ProvisionalBrief): ExpansionOutput {
+export function fallbackExpansion(brief: ProvisionalBrief): ExpansionOutput {
   return {
     objective_md: `# Objective\n\n${brief.text}\n`,
     contract: makeProvisionalContract(brief.text),

@@ -17,6 +17,10 @@ Group=horizon
 # Install root (contains config/, autonomy/, src/, vendor/).
 WorkingDirectory=/opt/zcode-horizon
 Environment=HORIZON_ROOT=/opt/zcode-horizon
+# Execution mode is config, not a flag: config/horizon.config.json -> models.mode
+# ("mock" = zero spend; "zcode-live" = real ZCode episodes, needs models.zcode_live.*).
+# A live preflight failure exits non-zero and systemd restarts it; it never
+# silently falls back to mock.
 # Single orchestrator process per host, enforced with a pidfile lock (goal §7).
 ExecStart=/usr/bin/npx tsx src/orchestrator/cli.ts serve --port 8790
 ExecStartPost=/bin/sh -c 'sleep 1'

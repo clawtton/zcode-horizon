@@ -107,6 +107,20 @@ export class UsageLedger {
     return [...this.entries];
   }
 
+  /** Restore persisted entries (the live ledger is reloaded on serve start). */
+  restore(entries: LedgerEntry[]): void {
+    for (const entry of entries) {
+      const duplicate = this.entries.some(
+        (e) => e.ts === entry.ts && e.run_id === entry.run_id && e.role === entry.role && e.input_tokens === entry.input_tokens,
+      );
+      if (!duplicate) this.entries.push({ ...entry });
+    }
+  }
+
+  pecSpentByRun(runId: string): number {
+    return this.entries.filter((e) => e.run_id === runId).reduce((sum, e) => sum + e.pec, 0);
+  }
+
   pecSpent(since?: Date): number {
     return this.entries
       .filter((e) => !since || new Date(e.ts) >= since)

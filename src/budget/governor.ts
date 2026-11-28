@@ -4,7 +4,7 @@
 // across concurrent runs by fair share weighted by recent yield per PEC.
 
 import type { HorizonConfig, RateCalendar } from "../config.ts";
-import { UsageLedger, type CallUsage } from "./credits.ts";
+import { UsageLedger, type CallUsage, type LedgerEntry } from "./credits.ts";
 import { calibratedEstimateFallback, type BudgetStateName, type QuotaReading } from "./quota-probe.ts";
 
 export interface GovernorSnapshot {
@@ -36,7 +36,7 @@ export class BudgetGovernor {
     private readonly deps: GovernorDeps = {},
   ) {}
 
-  recordCall(runId: string, model: string, role: string, usage: CallUsage, at: Date = new Date(), probeClass?: string): { billed: number; pec: number } {
+  recordCall(runId: string, model: string, role: string, usage: CallUsage, at: Date = new Date(), probeClass?: string): { billed: number; pec: number; entry: LedgerEntry } {
     const entry = this.ledger.record(
       {
         ts: at.toISOString(),
@@ -53,7 +53,7 @@ export class BudgetGovernor {
       },
       this.rateCalendar,
     );
-    return { billed: entry.billed_credits, pec: entry.pec };
+    return { billed: entry.billed_credits, pec: entry.pec, entry };
   }
 
   markQuotaFailure(): void {

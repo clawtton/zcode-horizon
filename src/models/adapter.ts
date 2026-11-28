@@ -13,6 +13,13 @@ export interface AgentAdapter {
   runEpisode(prompt: string, env: EpisodeEnv, budget: EpisodeBudget): Promise<EpisodeResult>;
 }
 
+/** Premium lane (docs/two-lane-design.md): tool-less planner/reviewer on any
+ * provider. Its calls are accounted in that provider's tokens, never in PEC —
+ * the GLM rate calendar does not describe them. */
+export function isPremiumAdapter(adapter: AgentAdapter): boolean {
+  return adapter.name.startsWith("premium:");
+}
+
 /** Machine-readable role header embedded at the top of every role prompt.
  * The mock adapter and logging key off it; ZCode simply sees it as text. */
 export function roleHeader(fields: Record<string, string>): string {

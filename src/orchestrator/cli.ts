@@ -1,14 +1,19 @@
 // CLI — goal-v3 §14: mirrors the HTTP API plus `horizon start "<sentence>"`.
+//
+// Adapter selection lives in ./live.ts and follows config `models.mode`: mock
+// by default (zero model spend), "zcode-live" for real ZCode episodes with the
+// budget governor and off-peak deferral wired in. The banner printed at startup
+// names the adapter so a mock run can never be mistaken for a live one.
 
 import fs from "node:fs";
 import path from "node:path";
-import { loadConfig } from "../config.ts";
+import { loadConfig, type Config } from "../config.ts";
 import { MockAdapter } from "../models/mock.ts";
-import { ZCodeAdapter } from "../models/zcode.ts";
-import { PremiumTextAdapter } from "../models/premium.ts";
-import type { AgentAdapter } from "../models/adapter.ts";
 import { RunService } from "../api/runs.ts";
 import { createServer } from "./server.ts";
+import { runtimeFlags, selectRuntime, type RuntimeSelection } from "./live.ts";
+import { ledgerFile, readLedgerEntries } from "../budget/ledger-file.ts";
+import { nextWindowBoundary, peakStatusNow } from "../budget/window.ts";
 
 interface CliArgs {
   command: string;
@@ -46,62 +51,28 @@ function usage(): string {
   return [
     "zcode-horizon CLI",
     "",
-    "  horizon start \"<one-sentence objective>\" [--root DIR]   # gate-3 entry; returns a run id in <10s",
-    "  horizon serve [--port 8790] [--root DIR]                # signed HTTP API for the Rakazo bridge",
-    "  horizon status <run_id>",
-    "  horizon handoff <run_id>",
-    "  horizon amend <run_id> \"<amendment text>\"",
+    '  horizon start "<one-sentence objective>" [--root DIR]   # gate-3 entry; returns a run id in <10s',
+    "  horizon serve [--port 8790] [--host ADDR] [--root DIR]    # signed HTTP API for the Rakazo bridge",
+    "  horizon status <run_id>,",
+    "  horizon handoff <run_id>,",
+    '  horizon amend <run_id> "<amendment text>"',
     "  horizon pause <run_id> | resume <run_id> | stop <run_id>",
     "  horizon stop-all",
     "  horizon budget",
     "",
-    "All gates except `--live` run against the mock adapter (goal §15).",
+    "Execution mode is a config switch, not a flag: config/horizon.config.json → models.mode.",
+    '  "mock" (default)      offline gates on the mock adapter: zero model spend (goal §15).',
+    '  "zcode-live"         every episode is a headless ZCode session (spends plan quota); the budget',
+    "                       governor and off-peak deferral are wired in, and the startup banner says so.",
+    "                       Requires models.zcode_live.provider_config_file (coding-plan API key).",
+    "  --zcode-bin PATH                 zcode binary for this process (default: models.zcode_live.bin, then PATH)",
+    "  --executor-provider FILE         ZCode personal provider config for executors (coding-plan API key)",
+    "  --adjudicator-provider FILE      same for the adjudicator (the other model)",
+    "  --no-defer / --defer             off-peak deferral off / on (default: config, on when live)",
+    "",
+    "  HORIZON_ZCODE_BIN, HORIZON_ZCODE_PROVIDER_CONFIG_FILE, HORIZON_ZCODE_ADJUDICATOR_PROVIDER_CONFIG_FILE",
+    "                                   same overrides via the environment (flags win).",
   ].join("\n");
-}
-
-
-/** Adapter factory — goal §8. mock = offline gates; zcode-live = GLM via the
- * supported ZCode CLI (primary executes, secondary audits in plan mode).
- * premium (any OpenAI/Anthropic-compatible API) overlays the planner and
- * auditor lanes when enabled; it is tool-less text packets only and fails
- * closed when its key env is missing. */
-function buildAdapters(cfg: ReturnType<typeof loadConfig>): {
-  primary: AgentAdapter;
-  secondary: AgentAdapter;
-  planner?: AgentAdapter;
-  auditor?: AgentAdapter;
-} {
-  let primary: AgentAdapter;
-  let secondary: AgentAdapter;
-  if (cfg.horizon.models.mode === "zcode-live") {
-    const z = cfg.horizon.models.zcode_live;
-    if (!z.provider_config_file || !z.credential_secret_file || !z.data_base_root) {
-      throw new Error("models.mode=zcode-live requires models.zcode_live.{provider_config_file,credential_secret_file,data_base_root}");
-    }
-    primary = new ZCodeAdapter(
-      { bin: z.bin, mode: "yolo", providerConfigFile: z.provider_config_file, credentialSecretFile: z.credential_secret_file, dataBaseRoot: z.data_base_root },
-      "-executor",
-    );
-    secondary = new ZCodeAdapter(
-      { bin: z.bin, mode: "plan", providerConfigFile: z.provider_config_file, credentialSecretFile: z.credential_secret_file, dataBaseRoot: z.data_base_root },
-      "-auditor",
-    );
-  } else {
-    primary = new MockAdapter({ model: cfg.horizon.mea.primary_model });
-    secondary = new MockAdapter({ model: cfg.horizon.mea.secondary_model });
-  }
-  const adapters: ReturnType<typeof buildAdapters> = { primary, secondary };
-  const prem = cfg.horizon.models.premium;
-  if (prem.enabled) {
-    try {
-      const premium = new PremiumTextAdapter(prem);
-      if (prem.roles.planner) adapters.planner = premium;
-      if (prem.roles.auditor) adapters.auditor = premium;
-    } catch (err) {
-      console.error(`premium lane disabled: ${err instanceof Error ? err.message : String(err)}`);
-    }
-  }
-  return adapters;
 }
 
 export function main(argv: string[]): number {
@@ -115,54 +86,28 @@ export function main(argv: string[]): number {
 
   switch (args.command) {
     case "start": {
-      const text = args.positional.join(" ").trim();
-      if (!text) {
-        console.error('usage: horizon start "<one-sentence objective>"');
-        return 2;
-      }
       if (args.flags["live"]) {
-        console.error("live execution is enabled via config models.mode=\"zcode-live\" + models.premium (if desired) — not a CLI flag; costs real quota");
+        console.error('live execution is a config switch: models.mode="zcode-live" (+ models.zcode_live.*) in config/horizon.config.json — not a CLI flag; costs real quota');
         return 1;
       }
-      const started = Date.now();
-      const service = new RunService(cfg, buildAdapters(cfg), { runsRoot: path.join(root, "runs") });
-      const handle = service.createOperatorRun({ text, chat_id: "cli", sender_id: "cli-operator" });
-      // Fast ack already satisfied: print the run id immediately (goal §2.2).
-      process.stdout.write(
-        `${JSON.stringify({ run_id: handle.run_id, provisional_brief: { run_id: handle.run_id, text: handle.provisional_brief.text, workspace: handle.provisional_brief.workspace, workspace_kind: handle.provisional_brief.workspace_kind } }, null, 2)}\n`,
-      );
-      const ackMs = Date.now() - started;
-      void service
-        .waitForExpansion(handle.run_id)
-        .then(async ({ degraded }) => {
-          // Status goes to stderr so stdout stays pure JSON (the bridge reads
-          // only the ack object from stdout; goal §2.2).
-          const lines = await service.status(handle.run_id);
-          process.stderr.write(
-            [
-              "",
-              ...lines,
-              "",
-              `expansion: ${degraded ? "DEGRADED (provisional brief in use)" : "complete"}`,
-              `ack latency: ${ackMs}ms (deadline ${cfg.horizon.chat.ack_deadline_ms}ms)`,
-            ].join("\n") + "\n",
-          );
-          return service;
-        })
-        .then(() => 0)
-        .catch((err: unknown) => {
+      void startCommand(args, cfg, root).then(
+        (code) => process.exit(code),
+        (err: unknown) => {
           console.error(err instanceof Error ? err.stack : String(err));
-          return 1;
-        })
-        .then((code) => process.exit(code ?? 0));
+          process.exit(1);
+        },
+      );
       return -1; // exit decided asynchronously
     }
     case "serve": {
-      const service = new RunService(cfg, buildAdapters(cfg), { runsRoot: path.join(root, "runs") });
-      const port = Number(args.flags["port"] ?? 8790);
-      const host = args.flags["host"] ?? "127.0.0.1";
-      createServer(cfg, service, { port, host });
-      console.log(`zcode-horizon API listening on http://127.0.0.1:${port} (HMAC-signed; senders: ${cfg.horizon.allowed_senders.length ? cfg.horizon.allowed_senders.join(",") : "(none — config.allowed_senders is empty)"})`);
+      if (args.flags["live"]) {
+        console.error('live execution is a config switch: models.mode="zcode-live" (+ models.zcode_live.*) in config/horizon.config.json — not a CLI flag; costs real quota');
+        return 1;
+      }
+      void serveCommand(args, cfg, root).catch((err: unknown) => {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exit(1);
+      });
       return -1; // keep serving until signal
     }
     case "dry-run": {
@@ -193,10 +138,39 @@ export function main(argv: string[]): number {
       return 1;
     }
     case "budget": {
-      void import("../budget/window.ts").then(({ nextWindowBoundary, peakStatusNow }) => {
-        const now = new Date();
-        console.log(JSON.stringify({ peak_or_offpeak: peakStatusNow(now, cfg.rateCalendar), next_window: nextWindowBoundary(now, cfg.rateCalendar) }, null, 2));
-      });
+      const now = new Date();
+      const entries = readLedgerEntries(ledgerFile(root));
+      const sgtShift = 8 * 3_600_000;
+      const dayStart = Math.floor((now.getTime() + sgtShift) / 86_400_000) * 86_400_000 - sgtShift;
+      const today = entries.filter((e) => new Date(e.ts).getTime() >= dayStart);
+      const sum = (list: typeof entries, key: "pec" | "billed_credits"): number =>
+        Math.round(list.reduce((n, e) => n + e[key], 0) * 10_000) / 10_000;
+      const byRun: Record<string, number> = {};
+      for (const e of entries) byRun[e.run_id] = Math.round(((byRun[e.run_id] ?? 0) + e.pec) * 10_000) / 10_000;
+      console.log(
+        JSON.stringify(
+          {
+            mode: entries.length > 0 ? "live ledger found" : "mock (no ledger entries — no model calls recorded)",
+            config_mode: cfg.horizon.models.mode,
+            peak_or_offpeak: peakStatusNow(now, cfg.rateCalendar),
+            next_window: nextWindowBoundary(now, cfg.rateCalendar),
+            caps: {
+              global_daily_cap_pec: cfg.horizon.budget.global_daily_cap_pec,
+              per_run_cap_pec: cfg.defaultEnvelope.budget_cap_pec,
+            },
+            ledger: {
+              entries: entries.length,
+              pec_total: sum(entries, "pec"),
+              billed_credits_total: sum(entries, "billed_credits"),
+              entries_today_sgt: today.length,
+              pec_today_sgt: sum(today, "pec"),
+              by_run: byRun,
+            },
+          },
+          null,
+          2,
+        ),
+      );
       return 0;
     }
     case "help":
@@ -206,7 +180,64 @@ export function main(argv: string[]): number {
   }
 }
 
-function coldService(cfg: ReturnType<typeof loadConfig>, root: string): RunService {
+/** Select the runtime or fail loudly; never a silent fallback to mock. */
+async function selectOrExit(args: CliArgs, cfg: Config): Promise<RuntimeSelection | null> {
+  try {
+    return await selectRuntime(cfg, runtimeFlags(args.flags));
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    return null;
+  }
+}
+
+async function startCommand(args: CliArgs, cfg: Config, root: string): Promise<number> {
+  const text = args.positional.join(" ").trim();
+  if (!text) {
+    console.error('usage: horizon start "<one-sentence objective>"');
+    return 2;
+  }
+  const runtime = await selectOrExit(args, cfg);
+  if (!runtime) return 1;
+  for (const line of runtime.banner) console.error(line);
+
+  const started = Date.now();
+  const service = new RunService(cfg, runtime.adapters, { runsRoot: path.join(root, "runs"), ...runtime.serviceOptions });
+  const handle = service.createOperatorRun({ text, chat_id: "cli", sender_id: "cli-operator" });
+  // Fast ack already satisfied: print the run id immediately (goal §2.2).
+  process.stdout.write(
+    `${JSON.stringify({ run_id: handle.run_id, provisional_brief: { run_id: handle.run_id, text: handle.provisional_brief.text, workspace: handle.provisional_brief.workspace, workspace_kind: handle.provisional_brief.workspace_kind } }, null, 2)}\n`,
+  );
+  const ackMs = Date.now() - started;
+  const { degraded } = await service.waitForExpansion(handle.run_id);
+  // Status goes to stderr so stdout stays pure JSON (the bridge reads
+  // only the ack object from stdout; goal §2.2).
+  const lines = await service.status(handle.run_id);
+  process.stderr.write(
+    ["", ...lines, "", `expansion: ${degraded ? "DEGRADED (provisional brief in use)" : "complete"}`, `ack latency: ${ackMs}ms (deadline ${cfg.horizon.chat.ack_deadline_ms}ms)`].join("\n") + "\n",
+  );
+  const deferred = service.deferredCount(handle.run_id);
+  if (deferred > 0) {
+    process.stderr.write(`${deferred} probe(s) are deferred to the next off-peak window; this process exits now — run \`serve\` to keep them alive.\n`);
+  }
+  return 0;
+}
+
+async function serveCommand(args: CliArgs, cfg: Config, root: string): Promise<void> {
+  const runtime = await selectOrExit(args, cfg);
+  if (!runtime) process.exit(1);
+  for (const line of runtime.banner) console.log(line);
+  const service = new RunService(cfg, runtime.adapters, { runsRoot: path.join(root, "runs"), ...runtime.serviceOptions });
+  const port = Number(args.flags["port"] ?? 8790);
+  const host = args.flags["host"] ?? "127.0.0.1";
+  await createServer(cfg, service, { port, host });
+  console.log(
+    `zcode-horizon API listening on http://${host}:${port} (adapter: ${runtime.mode}; HMAC-signed; senders: ${
+      cfg.horizon.allowed_senders.length ? cfg.horizon.allowed_senders.join(",") : "(none — config.allowed_senders is empty)"
+    })`,
+  );
+}
+
+function coldService(cfg: Config, root: string): RunService {
   return new RunService(cfg, { primary: new MockAdapter(), secondary: new MockAdapter() }, { runsRoot: path.join(root, "runs") });
 }
 

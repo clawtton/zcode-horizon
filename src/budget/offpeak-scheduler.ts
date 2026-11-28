@@ -140,6 +140,11 @@ export class OffpeakScheduler {
     return this.queue.length;
   }
 
+  /** Stop: drop every deferred item (state/offpeak-queue.jsonl keeps the history). */
+  clear(): void {
+    this.queue = [];
+  }
+
   /** §6.8 window planning: keep peak_reserve_fraction of the 5-hour window
    * free at each peak start. */
   reservePec(capPec: number): number {

@@ -56,8 +56,11 @@ describe("event log", () => {
     expect(validateEventLine(JSON.stringify({ schema_version: 99, seq: 1, ts: "2026-11-28T00:00:00Z", run_id: "r", type: "CHECKPOINT", payload: {} }))).toBeNull();
   });
 
-  it("declares all 56 event names from the goal", () => {
-    expect(EVENT_NAMES.length).toBe(56);
+  it("declares all 59 event names (56 from the goal + 3 live budget/off-peak trail kinds)", () => {
+    expect(EVENT_NAMES.length).toBe(59);
+    for (const name of ["BUDGET_LEDGER", "BUDGET_EXHAUSTED", "OFFPEAK_PROMOTED"]) {
+      expect(EVENT_NAMES).toContain(name);
+    }
     for (const name of ["HONEYTOKEN_TOUCHED", "OFFPEAK_DEFERRED", "RATE_CALENDAR_UPDATED", "DREAM_SYNC", "RUN_STOPPED"]) {
       expect(EVENT_NAMES).toContain(name);
     }

@@ -25,8 +25,13 @@ async function makeRoot(): Promise<string> {
   for (const dir of ["config", "autonomy", "secrets"]) {
     fs.mkdirSync(path.join(root, dir), { recursive: true });
   }
+  // Shipped files only: the gitignored deployment override (src/config.ts
+  // LOCAL_CONFIG_FILE) must never put a developer's live mode or host paths
+  // into this sandbox. This spec does not import src/, so the name is spelled out.
+  const LOCAL_CONFIG_FILE = "horizon.local.json";
   const copy = (from: string, to: string): void => {
     for (const entry of fs.readdirSync(from, { withFileTypes: true })) {
+      if (entry.name === LOCAL_CONFIG_FILE) continue;
       const s = path.join(from, entry.name);
       const d = path.join(to, entry.name);
       if (entry.isDirectory()) copy(s, d);

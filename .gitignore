@@ -13,3 +13,5 @@ autonomy/autonomy.md
 autonomy/escalations.jsonl
 benchmark/workspaces/
 test-results/
+# Deployment overrides (live mode, container paths, credential store) — never ship these.
+config/horizon.local.json

@@ -69,7 +69,7 @@ mkdir -p secrets && node -e "
 #   "allowed_senders": ["long-zcoder-bot", "josh"]
 
 # verify the install (offline, zero model spend — everything runs on the mock adapter)
-npm run typecheck && npm test                                    # 145 tests + 10 playwright e2e*
+npm run typecheck && npm test                                    # 171 tests + 10 playwright e2e*
 npx tsx src/orchestrator/cli.ts dry-run                          # gate 4: 22 sections
 npx tsx src/orchestrator/cli.ts simulate --hours 10 --start "Mon 10:00 Asia/Singapore"
 npx playwright test                                              # *e2e suite
@@ -112,36 +112,56 @@ The stream parser accepts both result-record conventions: the CLI's current
 episode metadata (`usage_source`) so the ledger's confidence is auditable.
 
 Requirements (all preflighted before anything spends; a failure exits non-zero naming the
-missing piece — live mode never falls back to mock silently):
+missing piece — live mode never falls back to mock silently). Full walkthrough, including the
+login procedure and what off-peak really is on a coding plan:
+**[`docs/coding-plan-login.md`](./docs/coding-plan-login.md)**.
 
-1. The headless ZCode CLI for the user that runs `serve` (`zcode --version` must exit 0).
-   Override with `models.zcode_live.bin`, `--zcode-bin` or `HORIZON_ZCODE_BIN`. Its runtime is
+1. The headless ZCode CLI for the user that runs `serve`. Override with
+   `models.zcode_live.bin`, `--zcode-bin` or `HORIZON_ZCODE_BIN`. Its runtime is
    Node 24.14 — build it from zai-org/ZCode (`pnpm install --frozen-lockfile &&
-   pnpm --filter @zcode/cli... build`, then `node apps/zcode-cli/packages/cli/dist/zcode.cjs`)
-   or build the single-binary SEA (`pnpm --filter @zcode/cli sea --target linux-x64`, which
-   embeds Node). A `node:22` container cannot run the Node bundle. A desktop-app `zcode`
-   binary does not answer `-p`. Sessions get a scrubbed env, so a bare name is resolved to an
-   absolute path first.
-2. A ZCode personal provider config carrying the coding-plan API key — for the executor
-   (`models.zcode_live.provider_config_file`, `--executor-provider` or
-   `HORIZON_ZCODE_PROVIDER_CONFIG_FILE`) and, to run the adjudicator on the other model, a
-   second one (`models.zcode_live.adjudicator_provider_config_file`, `--adjudicator-provider`
-   or `HORIZON_ZCODE_ADJUDICATOR_PROVIDER_CONFIG_FILE`; the CLI has no `--model` flag).
-   Relative paths resolve against the harness root. Every session runs under an isolated
-   HOME, so a host login is invisible to it.
-3. `models.zcode_live.executor_mode` / `adjudicator_mode` default to `yolo` / `plan`; without
+   pnpm --filter @zcode/cli... build`) or the single-binary SEA
+   (`pnpm --filter @zcode/cli sea --target linux-x64`, which embeds Node). Copy the
+   whole `apps/zcode-cli/packages/cli/dist/`: the bundle needs `provider/zcode-builtin.json`
+   beside it, and without it `--version` works while `-p`/`login`/`app-server` all die. A
+   `node:22` container cannot run the Node bundle. A desktop-app `zcode` binary does not
+   answer `-p`. Sessions get a scrubbed env, so a bare name is resolved to an absolute
+   path first.
+2. Credentials an isolated session can actually use — one of:
+   - a **coding-plan login**: `zcode login bigmodel|zai` writes an encrypted store; point
+     `models.zcode_live.credentials_file` (absolute) and `credential_secret_file` at it. The
+     role files then only select the `account:*` provider and model; or
+   - a **personal provider config with a non-empty `access.apiKey`** (the CLI reads it
+     inline; an empty key is the dead configuration the preflight refuses).
+   One provider file per role (`provider_config_file`, `--executor-provider`,
+   `HORIZON_ZCODE_PROVIDER_CONFIG_FILE`; and the `adjudicator_*` twins) because the CLI has
+   no `--model` flag. Relative paths resolve against the harness root.
+3. **An authenticated probe** proves the above: `horizon preflight` makes one plan-mode
+   call per provider file through the exact session environment; `probe_on_boot: true` (or
+   `serve --probe`) runs it at boot and refuses to start on failure. `zcode --version`
+   proves only the binary.
+4. `models.zcode_live.executor_mode` / `adjudicator_mode` default to `yolo` / `plan`; without
    a premium planner the GLM planner runs in `plan` mode, so it can never mutate the workspace.
 
+Keep deployment settings in the gitignored **`config/horizon.local.json`** (deep-merged over
+the tracked config) so the shipped file stays at `mode: "mock"` — a fresh clone never spends,
+and test sandboxes, which copy only shipped files, never see your live mode or host paths.
+
 ```jsonc
-// config/horizon.config.json
+// config/horizon.local.json  (gitignored; paths as seen by the process that serves)
 { "models": { "mode": "zcode-live",
-  "zcode_live": { "provider_config_file": "secrets/zcode-provider-executor.json",
-                  "adjudicator_provider_config_file": "secrets/zcode-provider-adjudicator.json" } } }
+  "zcode_live": { "bin": "/usr/local/bin/zcode",
+                  "provider_config_file": "secrets/zcode-provider-executor.json",
+                  "adjudicator_provider_config_file": "secrets/zcode-provider-adjudicator.json",
+                  "credentials_file": "/app/secrets/zcode-auth/.zcode/v2/credentials.json",
+                  "credential_secret_file": "/app/secrets/zcode-auth/.zcode/v2/credential-secret",
+                  "probe_on_boot": true } } }
 ```
 
 ```bash
+npx tsx src/orchestrator/cli.ts preflight      # static checks + one authenticated call per role file
 npx tsx src/orchestrator/cli.ts serve --port 8790 --host 0.0.0.0
-# ADAPTER: live — zcode <version> (<bin>); executor yolo on glm-5.4, adjudicator plan on glm-5.3, planner plan on glm-5.4.
+# ADAPTER: live — zcode <version> (<bin>); executor yolo on <model>, adjudicator plan on <model>, planner plan on <model>.
+# AUTH: coding-plan login — account:bigmodel-individual-coding-plan/<model>, store <credentials_file>.
 # BUDGET: governor on — per-run cap 5000 PEC (envelope budget_cap_pec); ledger persisted to autonomy/usage-ledger.jsonl.
 # OFF-PEAK: deferral on — off-peak now (off-peak); peak_idle_policy=allow_standard.
 npx tsx src/orchestrator/cli.ts budget      # ledger totals, caps, current window, config mode

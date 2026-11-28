@@ -95,44 +95,64 @@ naming it, never a silent fallback to mock.
 On the machine that runs `serve` (the container from §1, or a native checkout under the
 `horizon` user with `deploy/zcode-horizon.service`):
 
-1. **The headless ZCode CLI on PATH** — `zcode --version` must print a version. Its runtime is
-   Node 24.14 (zai-org/ZCode `mise.toml`), so build it from source (`pnpm install
-   --frozen-lockfile && pnpm --filter @zcode/cli... build`, then `node
-   apps/zcode-cli/packages/cli/dist/zcode.cjs --version`) or build the single-binary SEA
-   (`pnpm --filter @zcode/cli sea --target linux-x64`, which embeds Node). A plain `node:22`
-   container cannot run the Node bundle, and a desktop-app `zcode` binary does not answer `-p`
-   (that is what the upstream pilot hit). Point `models.zcode_live.bin` at the absolute path
-   (or set `HORIZON_ZCODE_BIN`).
-2. **Two provider configs holding the coding-plan API key**, never committed, `chmod 600`:
-   `secrets/zcode-provider-executor.json` (default model glm-5.4) and
-   `secrets/zcode-provider-adjudicator.json` (default model glm-5.3). ZCode writes
-   `~/.zcode/v2/provider_config.json` when you pick "Use API Key" / "Use Subscription" under
-   Settings → Providers; copy it and change `defaultModelSelection.modelId` for the second
-   file. The CLI has no `--model` flag and every session runs under an isolated HOME, so these
-   files are the only auth a session ever sees.
-3. Flip the switch in `config/horizon.config.json` (relative paths resolve against the
-   harness root) and restart `serve` — the `docker run` line in §1 (in an image that has ZCode
-   installed) or `systemctl restart zcode-horizon` for the unit:
+1. **The headless ZCode CLI** — its runtime is Node 24.14 (zai-org/ZCode `mise.toml`),
+   so build it from source (`pnpm install --frozen-lockfile && pnpm --filter @zcode/cli...
+   build`) or build the single-binary SEA (`pnpm --filter @zcode/cli sea --target
+   linux-x64`, which embeds Node). Copy the **whole** `dist/`: the bundle needs
+   `provider/zcode-builtin.json` beside it — without it `zcode --version` prints a version
+   and every `-p`/`login` call still dies (`无法定位 CLI ZCode Built-in Provider Config`). A
+   plain `node:22` container cannot run the Node bundle, and a desktop-app `zcode` binary
+   does not answer `-p` (that is what the upstream pilot hit). Point `models.zcode_live.bin`
+   at the absolute path (or set `HORIZON_ZCODE_BIN`).
+2. **A coding-plan login the isolated sessions can see.** Do **not** copy the desktop's
+   `~/.zcode/v2/provider_config.json`: a provider set up through the desktop keeps its key in
+   the OS keyring, so the copied file carries an *empty* `apiKey` and every episode fails
+   authentication. Instead log the headless CLI in once, into a store on a persistent volume:
+   `zcode login bigmodel --no-browser` with `ZCODE_DATA_BASE_DIR=<store>` and
+   `ZCODE_CREDENTIAL_SECRET_FILE=<store>/.zcode/v2/credential-secret` (a private random file —
+   full commands in [`docs/coding-plan-login.md`](./coding-plan-login.md)). Then write two tiny
+   role files, `chmod 600`, that only select the `account:*` provider and a model —
+   `secrets/zcode-provider-executor.json` and `secrets/zcode-provider-adjudicator.json`
+   (the CLI has no `--model` flag, so one file per role).
+3. Put the switch and the paths in **`config/horizon.local.json`** (gitignored; deep-merged
+   over the tracked config, which stays at `mode: "mock"`) and restart `serve` — `docker
+   restart` for the container from §1 or `systemctl restart zcode-horizon` for the unit:
 
 ```jsonc
+// config/horizon.local.json — paths as seen by the process that serves
 "models": {
   "mode": "zcode-live",
   "zcode_live": {
-    "bin": "/opt/zcode/zcode",                                  // optional if on PATH
+    "bin": "/usr/local/bin/zcode",
     "provider_config_file": "secrets/zcode-provider-executor.json",
     "adjudicator_provider_config_file": "secrets/zcode-provider-adjudicator.json",
-    "offpeak_defer": true                                        // default; --no-defer for a one-off
+    "credentials_file": "/app/secrets/zcode-auth/.zcode/v2/credentials.json",   // absolute
+    "credential_secret_file": "/app/secrets/zcode-auth/.zcode/v2/credential-secret",
+    "probe_on_boot": true                                         // refuse to start on a dead login
   }
 }
 ```
 
-Then look for three banner lines in the log:
+Prove it before trusting it — `zcode --version` only proves the binary:
+
+```bash
+npx tsx src/orchestrator/cli.ts preflight
+# PROBE executor: authenticated — <model> answered "OK" in <ms>ms (tokens in <n>, out <n>)
+```
+
+Then look for four banner lines in the log:
 
 ```
-ADAPTER: live — zcode <version> (<bin>); executor yolo on glm-5.4, adjudicator plan on glm-5.3, planner plan on glm-5.4.
+ADAPTER: live — zcode <version> (<bin>); executor yolo on <model>, adjudicator plan on <model>, planner plan on <model>.
+AUTH: coding-plan login — account:bigmodel-individual-coding-plan/<model>, store <credentials_file>.
 BUDGET: governor on — per-run cap 5000 PEC (envelope budget_cap_pec); ledger persisted to autonomy/usage-ledger.jsonl.
 OFF-PEAK: deferral on — <peak|off-peak> now; peak_idle_policy=allow_standard.
 ```
+
+One expectation to set: on the BigModel coding plan the "idle" boost is a **separate ticketed
+provider**, not a cheaper rate on these calls — `offpeak_defer` shifts deferrable probes out of
+peak hours, but `-p` episodes spend normal quota. See
+[`docs/coding-plan-login.md`](./coding-plan-login.md#what-off-peak-is-on-a-coding-plan--and-what-it-is-not).
 
 From the bot side a real run shows the same three facts in status:
 

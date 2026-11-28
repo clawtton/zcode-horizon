@@ -15,8 +15,9 @@ import { OffpeakScheduler } from "../budget/offpeak-scheduler.ts";
 import { peakStatusNow } from "../budget/window.ts";
 import { MockAdapter } from "../models/mock.ts";
 import { PremiumTextAdapter } from "../models/premium.ts";
-import { ZCodeAdapter, DEFAULT_DISALLOWED_TOOLS } from "../models/zcode.ts";
+import { ZCodeAdapter, DEFAULT_DISALLOWED_TOOLS, readProviderAuth } from "../models/zcode.ts";
 import type { AgentAdapter } from "../models/adapter.ts";
+import type { EpisodeResult } from "../mea/types.ts";
 import type { RunServiceOptions } from "../api/runs.ts";
 
 export interface AdapterSet {
@@ -38,10 +39,24 @@ export interface RuntimeSelection {
   mode: "live" | "mock";
   adapters: AdapterSet;
   serviceOptions: RunServiceOptions;
-  /** Printed at startup: adapter, budget, off-peak policy, lanes. */
+  /** Printed at startup: adapter, auth, budget, off-peak policy, lanes. */
   banner: string[];
   zcodeVersion?: string;
+  /** Live only: one authenticated call per distinct provider file, through the
+   * exact session environment episodes get. Spends a trivial amount of quota;
+   * it is the only proof that "live" can reach a model. */
+  authProbe?: () => Promise<AuthProbe[]>;
 }
+
+export interface AuthProbe {
+  label: "executor" | "adjudicator";
+  providerFile: string;
+  result: EpisodeResult;
+}
+
+/** Short and tool-free by instruction, in plan mode: the cheapest call that proves authentication. */
+export const AUTH_PROBE_PROMPT = "Reply with exactly the word OK and nothing else. Do not read files and do not use any tools.";
+export const AUTH_PROBE_SECONDS = 120;
 
 export function runtimeFlags(flags: Record<string, string>): RuntimeFlags {
   return {
@@ -105,6 +120,7 @@ export interface LiveConfig {
   adjudicatorMode: "yolo" | "plan";
   disallowedTools: string | null;
   dataBaseRoot: string | null;
+  credentialsFile: string | null;
   credentialSecretFile: string | null;
 }
 
@@ -124,8 +140,37 @@ export function resolveLiveConfig(cfg: Config, flags: RuntimeFlags, env: NodeJS.
     adjudicatorMode: z.adjudicator_mode ?? "plan",
     disallowedTools: z.disallowed_tools === undefined || z.disallowed_tools === null ? DEFAULT_DISALLOWED_TOOLS : z.disallowed_tools,
     dataBaseRoot: nonEmpty(z.data_base_root),
+    credentialsFile: nonEmpty(env["HORIZON_ZCODE_CREDENTIALS_FILE"]) ?? nonEmpty(z.credentials_file),
     credentialSecretFile: nonEmpty(z.credential_secret_file),
   };
+}
+
+/** Static credential check: the session's provider config must be able to
+ * authenticate before a run may be called live. `zcode --version` proves the
+ * binary, not this — an empty key or a login the isolated session cannot see
+ * passes that and then fails every episode. */
+export function authProblem(
+  label: "executor" | "adjudicator",
+  file: string,
+  store: { credentialsFile: string | null; credentialSecretFile: string | null },
+): string | null {
+  const auth = readProviderAuth(file);
+  if (auth.kind === "api-key") {
+    return auth.hasKey
+      ? null
+      : `${label} provider config selects "${auth.providerId}" (${auth.modelId}) with an EMPTY access.apiKey — the CLI reads that key inline, so every episode would fail authentication`;
+  }
+  if (auth.kind === "account") {
+    const missing = !store.credentialsFile
+      ? "models.zcode_live.credentials_file"
+      : !store.credentialSecretFile
+        ? "models.zcode_live.credential_secret_file"
+        : null;
+    return missing
+      ? `${label} provider config selects the coding-plan account provider "${auth.providerId}" (${auth.modelId}): set ${missing} — an isolated session cannot see a host login`
+      : null;
+  }
+  return `${label} provider config ${file}: ${auth.reason}`;
 }
 
 /** The premium lane (docs/two-lane-design.md): a tool-less planner/reviewer on
@@ -188,6 +233,9 @@ export async function selectRuntime(cfg: Config, flags: RuntimeFlags): Promise<R
   }
   const executorProvider = live.executorProvider ? abs(live.executorProvider) : null;
   const adjudicatorProvider = live.adjudicatorProvider ? abs(live.adjudicatorProvider) : executorProvider;
+  // The CLI refuses a relative ZCODE_CREDENTIALS_FILE, and the store must outlive every session.
+  const credentialsFile = live.credentialsFile ? abs(live.credentialsFile) : null;
+  const credentialSecretFile = live.credentialSecretFile ? abs(live.credentialSecretFile) : null;
   const problems: string[] = [];
   if (!executorProvider) {
     problems.push("no executor provider config — set models.zcode_live.provider_config_file, HORIZON_ZCODE_PROVIDER_CONFIG_FILE or --executor-provider");
@@ -197,10 +245,26 @@ export async function selectRuntime(cfg: Config, flags: RuntimeFlags): Promise<R
   if (adjudicatorProvider && !fs.existsSync(adjudicatorProvider)) {
     problems.push(`adjudicator provider config not found: ${adjudicatorProvider}`);
   }
+  if (credentialsFile && !fs.existsSync(credentialsFile)) {
+    problems.push(`credentials store not found: ${credentialsFile} (log in against it — see docs/coding-plan-login.md)`);
+  }
+  if (credentialSecretFile && !fs.existsSync(credentialSecretFile)) {
+    problems.push(`credential secret file not found: ${credentialSecretFile}`);
+  }
+  const store = { credentialsFile, credentialSecretFile };
+  if (executorProvider && fs.existsSync(executorProvider)) {
+    const problem = authProblem("executor", executorProvider, store);
+    if (problem) problems.push(problem);
+  }
+  if (adjudicatorProvider && adjudicatorProvider !== executorProvider && fs.existsSync(adjudicatorProvider)) {
+    const problem = authProblem("adjudicator", adjudicatorProvider, store);
+    if (problem) problems.push(problem);
+  }
   if (problems.length > 0) {
     throw new Error(
-      `live mode: ${problems.join("; ")}. Every session runs under an isolated HOME (goal §8) and cannot see a host login; ` +
-        'the provider config must carry the coding-plan API key (access.type "api-key").',
+      `live mode: ${problems.join("; ")}. Every session runs under an isolated HOME (goal §8) and cannot see a host login: ` +
+        "the provider config must select either a personal provider with a non-empty access.apiKey, " +
+        "or an `account:*` coding-plan provider backed by models.zcode_live.credentials_file + credential_secret_file (written by `zcode login`).",
     );
   }
 
@@ -210,7 +274,8 @@ export async function selectRuntime(cfg: Config, flags: RuntimeFlags): Promise<R
     dataBaseRoot: live.dataBaseRoot ? abs(live.dataBaseRoot) : path.join(cfg.root, "state/zcode-sessions"),
     baseEnv: minimalEnv(),
     disallowedTools: live.disallowedTools,
-    ...(live.credentialSecretFile ? { credentialSecretFile: abs(live.credentialSecretFile) } : {}),
+    ...(credentialsFile ? { credentialsFile } : {}),
+    ...(credentialSecretFile ? { credentialSecretFile } : {}),
   };
   const base: AdapterSet = {
     primary: new ZCodeAdapter(
@@ -244,14 +309,41 @@ export async function selectRuntime(cfg: Config, flags: RuntimeFlags): Promise<R
   const peak = peakStatusNow(new Date(), cfg.rateCalendar);
   const sameModelFile = !live.adjudicatorProvider;
   const premiumPlanner = adapters.planner !== glmPlanner;
+  const executorAuth = readProviderAuth(executorProvider!);
+  const authLine =
+    executorAuth.kind === "account"
+      ? `AUTH: coding-plan login — ${executorAuth.providerId}/${executorAuth.modelId}, store ${credentialsFile}.`
+      : executorAuth.kind === "api-key"
+        ? `AUTH: API key in the provider config — ${executorAuth.providerId}/${executorAuth.modelId}.`
+        : "AUTH: unresolved.";
+
+  const probeTargets: { label: AuthProbe["label"]; file: string }[] = [{ label: "executor", file: executorProvider! }];
+  if (adjudicatorProvider && adjudicatorProvider !== executorProvider) probeTargets.push({ label: "adjudicator", file: adjudicatorProvider });
+  const authProbe = async (): Promise<AuthProbe[]> => {
+    const probes: AuthProbe[] = [];
+    for (const target of probeTargets) {
+      const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "zcode-horizon-probe-"));
+      try {
+        const probe = new ZCodeAdapter({ ...shared, mode: "plan", providerConfigFile: target.file }, "-probe");
+        const result = await probe.runEpisode(AUTH_PROBE_PROMPT, { cwd, env: {} }, { max_duration_seconds: AUTH_PROBE_SECONDS });
+        probes.push({ label: target.label, providerFile: target.file, result });
+      } finally {
+        fs.rmSync(cwd, { recursive: true, force: true });
+      }
+    }
+    return probes;
+  };
+
   return {
     mode: "live",
     adapters,
     serviceOptions,
     zcodeVersion: version,
+    authProbe,
     banner: [
       `ADAPTER: live — zcode ${version} (${bin}); executor ${live.executorMode} on ${cfg.horizon.mea.primary_model}, ` +
         `adjudicator ${live.adjudicatorMode} on ${cfg.horizon.mea.secondary_model}, planner ${premiumPlanner ? "premium" : `plan on ${cfg.horizon.mea.primary_model}`}.`,
+      authLine,
       `BUDGET: governor on — ${
         capGlobal !== null ? `global daily cap ${capGlobal} PEC shared by all runs` : `per-run cap ${perRunCap} PEC (envelope budget_cap_pec)`
       }; ledger persisted to autonomy/usage-ledger.jsonl.`,

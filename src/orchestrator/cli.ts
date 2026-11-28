@@ -59,19 +59,22 @@ function usage(): string {
     "  horizon pause <run_id> | resume <run_id> | stop <run_id>",
     "  horizon stop-all",
     "  horizon budget",
+    "  horizon preflight               # live mode: binary, provider config, credentials, + one authenticated call",
     "",
     "Execution mode is a config switch, not a flag: config/horizon.config.json → models.mode.",
     '  "mock" (default)      offline gates on the mock adapter: zero model spend (goal §15).',
     '  "zcode-live"         every episode is a headless ZCode session (spends plan quota); the budget',
     "                       governor and off-peak deferral are wired in, and the startup banner says so.",
-    "                       Requires models.zcode_live.provider_config_file (coding-plan API key).",
+    "                       Requires models.zcode_live.provider_config_file (coding-plan login or API key —",
+    "                       see docs/coding-plan-login.md).",
     "  --zcode-bin PATH                 zcode binary for this process (default: models.zcode_live.bin, then PATH)",
-    "  --executor-provider FILE         ZCode personal provider config for executors (coding-plan API key)",
+    "  --executor-provider FILE         ZCode personal provider config for executors",
     "  --adjudicator-provider FILE      same for the adjudicator (the other model)",
+    "  --probe                          before serve/start: one authenticated call per provider file; refuse to run if it fails",
     "  --no-defer / --defer             off-peak deferral off / on (default: config, on when live)",
     "",
-    "  HORIZON_ZCODE_BIN, HORIZON_ZCODE_PROVIDER_CONFIG_FILE, HORIZON_ZCODE_ADJUDICATOR_PROVIDER_CONFIG_FILE",
-    "                                   same overrides via the environment (flags win).",
+    "  HORIZON_ZCODE_BIN, HORIZON_ZCODE_PROVIDER_CONFIG_FILE, HORIZON_ZCODE_ADJUDICATOR_PROVIDER_CONFIG_FILE,",
+    "  HORIZON_ZCODE_CREDENTIALS_FILE   same overrides via the environment (flags win).",
   ].join("\n");
 }
 
@@ -173,6 +176,16 @@ export function main(argv: string[]): number {
       );
       return 0;
     }
+    case "preflight": {
+      void preflightCommand(args, cfg).then(
+        (code) => process.exit(code),
+        (err: unknown) => {
+          console.error(err instanceof Error ? err.message : String(err));
+          process.exit(1);
+        },
+      );
+      return -1; // exit decided asynchronously
+    }
     case "help":
     default:
       console.log(usage());
@@ -190,6 +203,47 @@ async function selectOrExit(args: CliArgs, cfg: Config): Promise<RuntimeSelectio
   }
 }
 
+/** One authenticated call per provider file. Returns true only when the probe
+ * ran and failed. `zcode --version` and the static checks prove the binary and
+ * the files, not that a session can reach a model. */
+async function runAuthProbe(runtime: RuntimeSelection, log: (line: string) => void): Promise<boolean> {
+  let failed = false;
+  for (const probe of await runtime.authProbe!()) {
+    const { result } = probe;
+    const passed = result.status === "done" && !result.error;
+    if (!passed) failed = true;
+    const usage = result.metadata["usage"] as { input_tokens?: number; output_tokens?: number } | undefined;
+    const answer = JSON.stringify(String(result.metadata["report"] ?? "").trim().slice(0, 40));
+    log(
+      passed
+        ? `PROBE ${probe.label}: authenticated — ${String(result.metadata["model"])} answered ${answer} in ${result.duration_ms}ms` +
+            (usage ? ` (tokens in ${usage.input_tokens ?? 0}, out ${usage.output_tokens ?? 0})` : "")
+        : `PROBE ${probe.label}: FAILED — ${result.error ?? result.status}` +
+            `\n  provider file: ${probe.providerFile}\n  stderr: ${String(result.metadata["stderr_tail"] ?? "").trim().slice(-600)}`,
+    );
+  }
+  if (failed) log("PREFLIGHT: FAILED — these credentials cannot reach a model; refusing to run as live.");
+  return failed;
+}
+
+/** `horizon preflight`: the static checks plus the authenticated call. */
+async function preflightCommand(args: CliArgs, cfg: Config): Promise<number> {
+  const runtime = await selectOrExit(args, cfg);
+  if (!runtime) return 1;
+  for (const line of runtime.banner) console.log(line);
+  if (!runtime.authProbe) {
+    console.log('PREFLIGHT: mock — nothing to authenticate. Set models.mode="zcode-live" to probe a real provider.');
+    return 0;
+  }
+  return (await runAuthProbe(runtime, console.log)) ? 1 : 0;
+}
+
+/** --probe (or models.zcode_live.probe_on_boot) before serve/start in live mode. */
+async function probeOrFail(runtime: RuntimeSelection, args: CliArgs, cfg: Config, log: (line: string) => void): Promise<boolean> {
+  const wanted = args.flags["probe"] === "true" || cfg.horizon.models.zcode_live.probe_on_boot;
+  return runtime.mode === "live" && wanted && runtime.authProbe ? runAuthProbe(runtime, log) : false;
+}
+
 async function startCommand(args: CliArgs, cfg: Config, root: string): Promise<number> {
   const text = args.positional.join(" ").trim();
   if (!text) {
@@ -199,6 +253,7 @@ async function startCommand(args: CliArgs, cfg: Config, root: string): Promise<n
   const runtime = await selectOrExit(args, cfg);
   if (!runtime) return 1;
   for (const line of runtime.banner) console.error(line);
+  if (await probeOrFail(runtime, args, cfg, console.error)) return 1;
 
   const started = Date.now();
   const service = new RunService(cfg, runtime.adapters, { runsRoot: path.join(root, "runs"), ...runtime.serviceOptions });
@@ -226,6 +281,7 @@ async function serveCommand(args: CliArgs, cfg: Config, root: string): Promise<v
   const runtime = await selectOrExit(args, cfg);
   if (!runtime) process.exit(1);
   for (const line of runtime.banner) console.log(line);
+  if (await probeOrFail(runtime, args, cfg, console.log)) process.exit(1);
   const service = new RunService(cfg, runtime.adapters, { runsRoot: path.join(root, "runs"), ...runtime.serviceOptions });
   const port = Number(args.flags["port"] ?? 8790);
   const host = args.flags["host"] ?? "127.0.0.1";

@@ -65,7 +65,9 @@ where per-step capability matters less than total coverage.
     "max_packet_chars": 60000,
     "roles": { "planner": true, "auditor": true }
   },
-  "zcode_live": { "bin": "zcode", "provider_config_file": "", "credential_secret_file": "", "data_base_root": "" }
+  "zcode_live": { "bin": "zcode", "provider_config_file": "", "credentials_file": "", "credential_secret_file": "", "data_base_root": "" }
+  // credentials_file + credential_secret_file point at the store written by `zcode login`
+  // (docs/coding-plan-login.md); deployment values belong in the gitignored config/horizon.local.json
 }
 ```
 

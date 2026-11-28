@@ -17,7 +17,7 @@ import { OffpeakScheduler } from "../src/budget/offpeak-scheduler.ts";
 import { classifyProviderFailure, routingFor } from "../src/models/failure-classify.ts";
 import { minimalEnv, resolveLiveConfig, resolveZcodeBin, runtimeFlags, selectRuntime } from "../src/orchestrator/live.ts";
 import type { AgentAdapter } from "../src/models/adapter.ts";
-import type { Config } from "../src/config.ts";
+import { loadConfig, type Config } from "../src/config.ts";
 
 const TEXT = "Verify the harness can refactor the parser module without breaking its tests.";
 const WIN32 = process.platform === "win32";
@@ -57,6 +57,39 @@ function goLive(cfg: Config, executor: string, adjudicator = ""): void {
   cfg.horizon.models.mode = "zcode-live";
   cfg.horizon.models.zcode_live["provider_config_file"] = executor;
   cfg.horizon.models.zcode_live["adjudicator_provider_config_file"] = adjudicator;
+}
+
+const ACCOUNT_PROVIDER = "account:bigmodel-individual-coding-plan";
+
+/** The env of the most recent stand-in CLI run that wrote `seen.<pid>.env` under `dir`. */
+async function latestSeenEnv(dir: string): Promise<Record<string, string>> {
+  const files = (await fsp.readdir(dir)).filter((f) => /^seen\.\d+\.env$/.test(f));
+  const newest = await Promise.all(files.map(async (f) => ({ f, m: (await fsp.stat(path.join(dir, f))).mtimeMs })));
+  newest.sort((a, b) => b.m - a.m);
+  return Object.fromEntries(
+    (await fsp.readFile(path.join(dir, newest[0]!.f), "utf8"))
+      .trim()
+      .split("\n")
+      .map((l) => {
+        const i = l.indexOf("=");
+        return [l.slice(0, i), l.slice(i + 1)];
+      }),
+  ) as Record<string, string>;
+}
+
+/** A minimal ZCode personal provider config that selects `providerId`/`modelId`.
+ * Account providers are defined by the CLI's catalog; a personal one carries
+ * its key inline, and an empty one is exactly the dead configuration the
+ * preflight must refuse. */
+function providerConfig(providerId: string, modelId: string, apiKey = ""): string {
+  const personal = providerId.startsWith("account:")
+    ? {}
+    : {
+        providerConfigRules: {
+          providerRules: [{ providerId, providerName: "test plan", config: { access: { type: "api-key", apiKey }, personalModelIds: [modelId] } }],
+        },
+      };
+  return JSON.stringify({ schemaVersion: 1, config: { ...personal, defaultModelSelection: { providerId, modelId } } });
 }
 
 describe("ZCode adapter against a stand-in CLI (goal §8)", () => {
@@ -108,8 +141,50 @@ describe("ZCode adapter against a stand-in CLI (goal §8)", () => {
     expect(env["HOME"]).not.toBe(process.env["HOME"]);
     expect(env["HOME"]).toContain("sessions");
     expect(env["ZCODE_PERSONAL_PROVIDER_CONFIG_FILE"]).toBe("/etc/zcode/provider.json");
+    expect(env["ZCODE_CREDENTIALS_FILE"]).toBeUndefined();
     expect(env["ZCODE_CREDENTIAL_SECRET_FILE"]).toBeUndefined();
     expect(env["PATH"]).toBeTruthy();
+  }, 30000);
+
+  it.skipIf(WIN32)("hands an isolated session the coding-plan login store through the CLI's own envs, never the command line", async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "zcode-adapter-"));
+    const out = path.join(dir, "seen");
+    const bin = await writeFakeZcode(
+      dir,
+      [
+        `printf '%s\\n' "$@" > "${out}.args"`,
+        `env | grep -E '^(HOME|ZCODE_[A-Z_]+)=' | sort > "${out}.env"`,
+        `printf '%s\\n' '{"type":"system","subtype":"init","model":"glm-5.4"}' '{"type":"result","result":"OK","is_error":false,"usage":{"input_tokens":900,"output_tokens":2}}'`,
+      ].join("\n"),
+    );
+    const adapter = new ZCodeAdapter({
+      bin,
+      mode: "plan",
+      providerConfigFile: "/etc/zcode/provider.json",
+      credentialsFile: "/srv/zcode-auth/.zcode/v2/credentials.json",
+      credentialSecretFile: "/srv/zcode-auth/.zcode/v2/credential-secret",
+      dataBaseRoot: path.join(dir, "sessions"),
+      baseEnv: { PATH: process.env["PATH"]! },
+    });
+    const result = await adapter.runEpisode("probe", { cwd: dir, env: {} }, { max_duration_seconds: 20 });
+    expect(result.status).toBe("done");
+
+    const env = Object.fromEntries(
+      fs
+        .readFileSync(`${out}.env`, "utf8")
+        .trim()
+        .split("\n")
+        .map((l) => {
+          const i = l.indexOf("=");
+          return [l.slice(0, i), l.slice(i + 1)];
+        }),
+    ) as Record<string, string>;
+    expect(env["ZCODE_PERSONAL_PROVIDER_CONFIG_FILE"]).toBe("/etc/zcode/provider.json");
+    expect(env["ZCODE_CREDENTIALS_FILE"]).toBe("/srv/zcode-auth/.zcode/v2/credentials.json");
+    expect(env["ZCODE_CREDENTIAL_SECRET_FILE"]).toBe("/srv/zcode-auth/.zcode/v2/credential-secret");
+    expect(env["HOME"]).toBe(env["ZCODE_DATA_BASE_DIR"]); // the store is shared; everything else stays isolated
+    // Paths only: no credential material ever reaches the process arguments.
+    expect(fs.readFileSync(`${out}.args`, "utf8")).not.toMatch(/credentials\.json|credential-secret/);
   }, 30000);
 
   it.skipIf(WIN32)("a non-zero exit is an error that keeps the CLI's stderr and classifies as authentication ⇒ escalate", async () => {
@@ -305,6 +380,23 @@ describe("off-peak deferral in the dispatch path (goal §6.8)", () => {
 });
 
 describe("runtime selection (src/orchestrator/live.ts)", () => {
+  it("deployment overrides live in a gitignored horizon.local.json; the shipped config and test sandboxes stay mock", async () => {
+    // The sandbox copies the project's config dir: if the developer has a local override (this deployment does),
+    // a sandbox that picked it up would come out live here.
+    const { root, cfg } = await makeSandboxRoot();
+    expect(cfg.horizon.models.mode).toBe("mock");
+
+    await fsp.writeFile(
+      path.join(root, "config", "horizon.local.json"),
+      JSON.stringify({ models: { mode: "zcode-live", zcode_live: { bin: "/usr/local/bin/zcode" } } }),
+    );
+    const deployed = loadConfig(root);
+    expect(deployed.horizon.models.mode).toBe("zcode-live");
+    expect(deployed.horizon.models.zcode_live.bin).toBe("/usr/local/bin/zcode");
+    expect(deployed.horizon.models.zcode_live.executor_mode).toBe("yolo"); // untouched keys keep shipped values
+    expect(deployed.horizon.models.premium.enabled).toBe(false);
+  });
+
   it("reads flags, scrubs the child env, and resolves the binary", async () => {
     expect(runtimeFlags({}).defer).toBeNull();
     expect(runtimeFlags({ "no-defer": "true" }).defer).toBe(false);
@@ -323,8 +415,12 @@ describe("runtime selection (src/orchestrator/live.ts)", () => {
     const resolved = resolveLiveConfig(cfg, none, {});
     expect(resolved.executorProvider).toBe("secrets/cfg.json");
     expect(resolved.adjudicatorProvider).toBeNull(); // empty ⇒ the executor's file
+    expect(resolved.credentialsFile).toBeNull();
     expect(resolved.adjudicatorMode).toBe("plan");
     expect(resolved.executorMode).toBe("yolo");
+    cfg.horizon.models.zcode_live.credentials_file = "secrets/zcode-auth/.zcode/v2/credentials.json";
+    expect(resolveLiveConfig(cfg, none, {}).credentialsFile).toBe("secrets/zcode-auth/.zcode/v2/credentials.json");
+    expect(resolveLiveConfig(cfg, none, { HORIZON_ZCODE_CREDENTIALS_FILE: "/env/credentials.json" }).credentialsFile).toBe("/env/credentials.json");
   });
 
   it("mock is the config default and says so; live fails loudly instead of falling back, and wires the governor + scheduler", async () => {
@@ -354,8 +450,8 @@ describe("runtime selection (src/orchestrator/live.ts)", () => {
 
     const executor = path.join(dir, "executor.json");
     const adjudicator = path.join(dir, "adjudicator.json");
-    await fsp.writeFile(executor, "{}");
-    await fsp.writeFile(adjudicator, "{}");
+    await fsp.writeFile(executor, providerConfig("personal-plan", "glm-5.4", "sk-test-not-a-real-key"));
+    await fsp.writeFile(adjudicator, providerConfig("personal-plan", "glm-5.3", "sk-test-not-a-real-key"));
     goLive(cfg, path.relative(cfg.root, executor), "/nonexistent/adjudicator.json");
     await expect(selectRuntime(cfg, runtimeFlags({}))).rejects.toThrow(/adjudicator provider config not found/);
     // Flags still override a broken config for one process.
@@ -399,12 +495,86 @@ describe("runtime selection (src/orchestrator/live.ts)", () => {
     expect((await selectRuntime(cfg, runtimeFlags({}))).mode).toBe("mock");
   });
 
+  it("never says live on credentials that cannot authenticate, and proves the real ones with an authenticated probe", async () => {
+    const { cfg } = await makeSandboxRoot();
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "zcode-live-auth-"));
+    const seen = path.join(dir, "seen");
+    // The stand-in CLI records the env it was handed and answers like a model.
+    const bin = await writeFakeZcode(
+      dir,
+      [
+        `env | grep -E '^(HOME|ZCODE_[A-Z_]+)=' | sort > "${seen}.$$.env"`,
+        `printf '%s\\n' '{"type":"system","subtype":"init","model":"glm-5.3-flash"}' '{"type":"result","result":"OK","is_error":false,"usage":{"input_tokens":1200,"output_tokens":2}}'`,
+      ].join("\n"),
+    );
+    cfg.horizon.models.zcode_live.bin = bin;
+    const executor = path.join(dir, "executor.json");
+    const rel = path.relative(cfg.root, executor);
+
+    // A personal provider with an empty key: the CLI reads that key inline, so every episode would 401.
+    await fsp.writeFile(executor, providerConfig("personal-plan", "glm-5.4", ""));
+    goLive(cfg, rel);
+    await expect(selectRuntime(cfg, runtimeFlags({}))).rejects.toThrow(/executor provider config selects "personal-plan" \(glm-5.4\) with an EMPTY access\.apiKey/);
+
+    // No selection at all: the session would authenticate however the CLI's own default does.
+    await fsp.writeFile(executor, "{}");
+    await expect(selectRuntime(cfg, runtimeFlags({}))).rejects.toThrow(/defaultModelSelection is missing/);
+    await fsp.writeFile(executor, "{not json");
+    await expect(selectRuntime(cfg, runtimeFlags({}))).rejects.toThrow(/not readable JSON/);
+
+    // A coding-plan account provider without the store its login lives in: an isolated session could never see it.
+    await fsp.writeFile(executor, providerConfig(ACCOUNT_PROVIDER, "GLM-5.3-Flash"));
+    await expect(selectRuntime(cfg, runtimeFlags({}))).rejects.toThrow(/set models\.zcode_live\.credentials_file/);
+    cfg.horizon.models.zcode_live.credentials_file = "/nonexistent/credentials.json";
+    await expect(selectRuntime(cfg, runtimeFlags({}))).rejects.toThrow(/credentials store not found/);
+    const authDir = path.join(dir, "zcode-auth", ".zcode", "v2");
+    await fsp.mkdir(authDir, { recursive: true });
+    await fsp.writeFile(path.join(authDir, "credentials.json"), "{}");
+    cfg.horizon.models.zcode_live.credentials_file = path.join(authDir, "credentials.json");
+    await expect(selectRuntime(cfg, runtimeFlags({}))).rejects.toThrow(/set models\.zcode_live\.credential_secret_file/);
+    await fsp.writeFile(path.join(authDir, "credential-secret"), "k".repeat(64));
+    cfg.horizon.models.zcode_live.credential_secret_file = path.join(authDir, "credential-secret");
+
+    // Store and key in place: live, and the banner names the login it runs on.
+    const live = await selectRuntime(cfg, runtimeFlags({}));
+    expect(live.mode).toBe("live");
+    expect(live.banner.join("\n")).toMatch(new RegExp(`AUTH: coding-plan login — ${ACCOUNT_PROVIDER}/GLM-5\\.3-Flash, store ${path.join(authDir, "credentials.json")}`));
+
+    // The probe is a plan-mode session with the executor's exact env: the store reaches it, nothing else is shared.
+    const probes = await live.authProbe!();
+    expect(probes).toHaveLength(1);
+    expect(probes[0]!.label).toBe("executor");
+    expect(probes[0]!.result.status).toBe("done");
+    expect(probes[0]!.result.metadata["usage"]).toMatchObject({ input_tokens: 1200, output_tokens: 2 });
+    const probeEnv = await latestSeenEnv(dir);
+    expect(probeEnv["ZCODE_PERSONAL_PROVIDER_CONFIG_FILE"]).toBe(executor);
+    expect(probeEnv["ZCODE_CREDENTIALS_FILE"]).toBe(path.join(authDir, "credentials.json"));
+    expect(probeEnv["ZCODE_CREDENTIAL_SECRET_FILE"]).toBe(path.join(authDir, "credential-secret"));
+    expect(probeEnv["HOME"]).toBe(probeEnv["ZCODE_DATA_BASE_DIR"]);
+    expect(fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith("zcode-horizon-probe-"))).toEqual([]); // the probe's scratch workspace is removed
+
+    // A second provider file is probed too, and one that cannot authenticate fails the whole preflight.
+    const adjudicator = path.join(dir, "adjudicator.json");
+    await fsp.writeFile(adjudicator, providerConfig(ACCOUNT_PROVIDER, "GLM-5.3"));
+    goLive(cfg, rel, path.relative(cfg.root, adjudicator));
+    expect(await (await selectRuntime(cfg, runtimeFlags({}))).authProbe!()).toHaveLength(2);
+    await fsp.writeFile(adjudicator, providerConfig("personal-plan", "glm-5.3", ""));
+    await expect(selectRuntime(cfg, runtimeFlags({}))).rejects.toThrow(/adjudicator provider config selects "personal-plan" \(glm-5\.3\) with an EMPTY access\.apiKey/);
+
+    // An inline key is the other supported route, and the banner says which one is in use.
+    await fsp.writeFile(executor, providerConfig("personal-plan", "glm-5.4", "sk-test-not-a-real-key"));
+    goLive(cfg, rel);
+    cfg.horizon.models.zcode_live.credentials_file = "";
+    cfg.horizon.models.zcode_live.credential_secret_file = "";
+    expect((await selectRuntime(cfg, runtimeFlags({}))).banner.join("\n")).toMatch(/AUTH: API key in the provider config — personal-plan\/glm-5\.4\./);
+  }, 30000);
+
   it("the premium lane overlays planner and auditor; the executor stays on ZCode, and the banner names it", async () => {
     const { cfg } = await makeSandboxRoot();
     const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "zcode-live-"));
     const bin = await writeFakeZcode(dir, `echo "zcode 4.0.0-test"`);
     const executor = path.join(dir, "executor.json");
-    await fsp.writeFile(executor, "{}");
+    await fsp.writeFile(executor, providerConfig("personal-plan", "glm-5.4", "sk-test-not-a-real-key"));
     goLive(cfg, path.relative(cfg.root, executor));
     cfg.horizon.models.zcode_live.bin = bin;
     cfg.horizon.models.premium.enabled = true;

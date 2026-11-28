@@ -132,9 +132,13 @@ const HorizonConfigFile = z.object({
         .object({
           /** ZCode CLI binary (name on PATH or absolute path). */
           bin: z.string().default("zcode"),
-          /** ZCode personal provider config for executors (goal §8): written by
-           * `zcode login` / Settings → Providers → Use API Key, carrying the
-           * coding-plan key. Relative paths resolve against the harness root. */
+          /** ZCode personal provider config for executors (goal §8). It selects
+           * the model AND says how the session authenticates: either
+           * `config.defaultModelSelection` names a personal provider with a
+           * non-empty `access.apiKey` (Settings → Providers → Use API Key), or
+           * it names an `account:*` coding-plan provider written by
+           * `zcode login` (then credentials_file + credential_secret_file are
+           * required). Relative paths resolve against the harness root. */
           provider_config_file: z.string().default(""),
           /** Same for the adjudicator — point it at a copy whose default model is
            * the cheaper one (the CLI has no --model flag). Empty ⇒ the executor's. */
@@ -144,8 +148,14 @@ const HorizonConfigFile = z.object({
           /** Space-separated ZCode tools an episode may not call. null ⇒ the
            * adapter default (interactive tools). */
           disallowed_tools: z.string().nullable().default(null),
-          /** Optional: a file the ZCode build reads via ZCODE_CREDENTIAL_SECRET_FILE
-           * (official CLI: not required for API-key provider configs). */
+          /** Coding-plan login store (official CLI env ZCODE_CREDENTIALS_FILE;
+           * must be an absolute path): the credentials.json written by
+           * `zcode login`. An isolated session has its own HOME, so without
+           * this it cannot see any login. Required for `account:*` providers. */
+          credentials_file: z.string().default(""),
+          /** The key for that store (official CLI env ZCODE_CREDENTIAL_SECRET_FILE):
+           * a private (0600) 32–4096 byte file that stands in for the OS keyring
+           * on a headless host. Required with credentials_file. */
           credential_secret_file: z.string().default(""),
           /** Per-session ZCode data dirs are created under this root (empty ⇒
            * <root>/state/zcode-sessions). */
@@ -153,6 +163,10 @@ const HorizonConfigFile = z.object({
           /** Defer deferrable probes during peak windows (goal §6.8) — the
            * off-peak credit discount applied to real dispatch. */
           offpeak_defer: z.boolean().default(true),
+          /** Run the authenticated probe when serve/start boots in live mode
+           * and refuse to start if it fails (one trivial call per boot). The
+           * static checks alone cannot tell a revoked login from a live one. */
+          probe_on_boot: z.boolean().default(false),
         })
         .default({}),
     })
@@ -234,8 +248,27 @@ function readJson(file: string): unknown {
   return JSON.parse(fs.readFileSync(file, "utf8"));
 }
 
+/** Deployment overrides, deep-merged over the tracked config: mode=live,
+ * container paths, credential store. Kept out of git so the shipped file stays
+ * at its zero-spend defaults (tests copy only shipped files and never see it). */
+export const LOCAL_CONFIG_FILE = "horizon.local.json";
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function mergePlain(base: unknown, override: unknown): unknown {
+  if (!isPlainObject(base) || !isPlainObject(override)) return override;
+  const out: Record<string, unknown> = { ...base };
+  for (const [key, value] of Object.entries(override)) out[key] = key in base ? mergePlain(base[key], value) : value;
+  return out;
+}
+
 export function loadConfig(root: string): Config {
-  const horizon = HorizonConfigFile.parse(readJson(path.join(root, "config/horizon.config.json")));
+  const localFile = path.join(root, "config", LOCAL_CONFIG_FILE);
+  const horizon = HorizonConfigFile.parse(
+    fs.existsSync(localFile) ? mergePlain(readJson(path.join(root, "config/horizon.config.json")), readJson(localFile)) : readJson(path.join(root, "config/horizon.config.json")),
+  );
   const disabled = horizon.test_only?.disabled_guards ?? [];
   if (disabled.length > 0 && process.env["HORIZON_ALLOW_DISABLED_GUARDS"] !== "1") {
     throw new Error(

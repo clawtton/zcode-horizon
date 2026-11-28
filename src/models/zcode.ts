@@ -9,8 +9,14 @@
 //   - model selection via a personal provider config file
 //     (ZCODE_PERSONAL_PROVIDER_CONFIG_FILE); the CLI has no --model flag
 //   - isolate every concurrent session with its own HOME and ZCODE_DATA_BASE_DIR
-//   - unattended credentials: the provider config carries the API key
-//     (access.type "api-key"); ZCode has no credential-file env of its own
+//   - unattended credentials, one of:
+//       * a personal provider whose access.type is "api-key" with a non-empty
+//         key in that file (the CLI reads it inline — no store lookup), or
+//       * a coding-plan account provider (`account:*`) from `zcode login`. The
+//         login lives in a credential store the isolated session cannot see, so
+//         the harness points it there with the CLI's own envs:
+//         ZCODE_CREDENTIALS_FILE, plus ZCODE_CREDENTIAL_SECRET_FILE (the file
+//         key that replaces the OS keyring on a headless host)
 //   - success requires exit 0 AND a terminal `result` record; exits 130/143/129
 //     are cancellations, never success
 //   - `-p` waits for background work with no timeout, so THIS harness enforces
@@ -34,11 +40,15 @@ export interface ZCodeAdapterOptions {
   /** `yolo` for executors, `plan` for director/adjudicator (goal §8). */
   mode?: "yolo" | "plan";
   /** Personal provider config file (ZCODE_PERSONAL_PROVIDER_CONFIG_FILE): model
-   * selection + the API key. Required for an isolated session, which cannot see
-   * a host login. */
+   * selection, and the API key for a personal provider. Required for an
+   * isolated session, which cannot see a host login. */
   providerConfigFile?: string;
-  /** Unattended credential secret file. ZCode has no official env for this; it
-   * is only meaningful with a wrapper binary that reads ZCODE_CREDENTIAL_SECRET_FILE. */
+  /** Coding-plan login store (ZCODE_CREDENTIALS_FILE, absolute path): the
+   * credentials.json written by `zcode login`. Required when the provider
+   * config selects an `account:*` provider. */
+  credentialsFile?: string;
+  /** Key for that store (ZCODE_CREDENTIAL_SECRET_FILE): a private 32–4096 byte
+   * file that stands in for the OS keyring on a headless host. */
   credentialSecretFile?: string;
   /** Base dir for isolated per-session state. */
   dataBaseRoot: string;
@@ -76,9 +86,11 @@ export class ZCodeAdapter implements AgentAdapter {
       USERPROFILE: dataDir, // same isolation on Windows hosts
       ZCODE_DATA_BASE_DIR: dataDir,
     };
-    // Credentials never live on the command line or in the prompt: the session
-    // reads them from the provider config the harness points it at.
+    // Credentials never live on the command line or in the prompt. An API key
+    // is read from the provider config the harness points the session at; a
+    // coding-plan login is read from the shared store through the CLI's own envs.
     if (this.opts.providerConfigFile) childEnv.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE = this.opts.providerConfigFile;
+    if (this.opts.credentialsFile) childEnv.ZCODE_CREDENTIALS_FILE = this.opts.credentialsFile;
     if (this.opts.credentialSecretFile) childEnv.ZCODE_CREDENTIAL_SECRET_FILE = this.opts.credentialSecretFile;
     return childEnv;
   }
@@ -304,6 +316,46 @@ export function parseStreamJson(raw: string): ParsedStream {
   }
   if (usage && !usage.model) usage.model = initModel;
   return { result, isError, usage, usageSource };
+}
+
+/** How a provider config file authenticates, read the way the CLI resolves a
+ * session: `config.defaultModelSelection` names the provider and model; that
+ * provider's `access` says whether the key is inline or lives in a login store. */
+export type ProviderAuth =
+  | { kind: "api-key"; providerId: string; modelId: string; hasKey: boolean }
+  | { kind: "account"; providerId: string; modelId: string }
+  | { kind: "unknown"; reason: string };
+
+export function readProviderAuth(file: string): ProviderAuth {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (err) {
+    return { kind: "unknown", reason: `not readable JSON (${err instanceof Error ? err.message : String(err)})` };
+  }
+  const config = (parsed as { config?: Record<string, unknown> } | null)?.config;
+  const selection = config?.["defaultModelSelection"] as { providerId?: unknown; modelId?: unknown } | undefined;
+  if (!selection || typeof selection["providerId"] !== "string" || typeof selection["modelId"] !== "string") {
+    return {
+      kind: "unknown",
+      reason: "config.defaultModelSelection is missing, so the session would authenticate however the CLI's own default does",
+    };
+  }
+  const providerId = selection["providerId"];
+  const modelId = selection["modelId"];
+  // Account providers are defined by the CLI's bundled catalog, never by this file.
+  if (providerId.startsWith("account:")) return { kind: "account", providerId, modelId };
+  const rules = (config?.["providerConfigRules"] as Record<string, unknown> | undefined)?.["providerRules"];
+  const rule = Array.isArray(rules) ? (rules as Record<string, unknown>[]).find((r) => r["providerId"] === providerId) : undefined;
+  if (!rule) return { kind: "unknown", reason: `provider "${providerId}" is not defined in the file` };
+  const access = (rule["config"] as Record<string, unknown> | undefined)?.["access"] as Record<string, unknown> | undefined;
+  const type = access?.["type"];
+  if (type === "zhipu-account") return { kind: "account", providerId, modelId };
+  if (type === "api-key") {
+    const key = access?.["apiKey"];
+    return { kind: "api-key", providerId, modelId, hasKey: typeof key === "string" && key.trim().length > 0 };
+  }
+  return { kind: "unknown", reason: `provider "${providerId}" uses unsupported access type "${String(type)}"` };
 }
 
 export { classifyProviderFailure };

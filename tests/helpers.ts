@@ -6,7 +6,7 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
 import { createHmac, createHash, randomBytes } from "node:crypto";
-import { makeTestConfig, type Config } from "../src/config.ts";
+import { LOCAL_CONFIG_FILE, makeTestConfig, type Config } from "../src/config.ts";
 
 const PROJECT_ROOT = path.resolve(import.meta.dirname, "..");
 
@@ -15,8 +15,10 @@ export async function makeSandboxRoot(
 ): Promise<{ root: string; cfg: Config; secret: Buffer }> {
   const root = await fsp.mkdtemp(path.join(os.tmpdir(), "horizon-test-"));
   // Copy shipped config + autonomy so thresholds keep their sourced defaults.
-  await copyDir(path.join(PROJECT_ROOT, "config"), path.join(root, "config"));
-  await copyDir(path.join(PROJECT_ROOT, "autonomy"), path.join(root, "autonomy"));
+  // A developer's deployment override is not shipped: it must never leak a
+  // live mode or a host path into a test sandbox.
+  await copyShippedDir(path.join(PROJECT_ROOT, "config"), path.join(root, "config"));
+  await copyShippedDir(path.join(PROJECT_ROOT, "autonomy"), path.join(root, "autonomy"));
   // Allowlist: tests sign with this sender; scopes confined to the sandbox.
   const cfg = makeTestConfig(root);
   cfg.horizon.allowed_senders = overrides.senders ?? ["test-sender"];
@@ -30,13 +32,28 @@ export async function makeSandboxRoot(
   return { root, cfg, secret };
 }
 
-async function copyDir(from: string, to: string): Promise<void> {
+/** Copy a directory tree as a clean checkout would have it: the gitignored
+ * deployment override is left behind on purpose. */
+export async function copyShippedDir(from: string, to: string): Promise<void> {
   await fsp.mkdir(to, { recursive: true });
   for (const entry of await fsp.readdir(from, { withFileTypes: true })) {
+    if (entry.name === LOCAL_CONFIG_FILE) continue;
     const src = path.join(from, entry.name);
     const dst = path.join(to, entry.name);
-    if (entry.isDirectory()) await copyDir(src, dst);
+    if (entry.isDirectory()) await copyShippedDir(src, dst);
     else await fsp.copyFile(src, dst);
+  }
+}
+
+/** Synchronous twin of copyShippedDir. */
+export function copyShippedDirSync(from: string, to: string): void {
+  fs.mkdirSync(to, { recursive: true });
+  for (const entry of fs.readdirSync(from, { withFileTypes: true })) {
+    if (entry.name === LOCAL_CONFIG_FILE) continue;
+    const src = path.join(from, entry.name);
+    const dst = path.join(to, entry.name);
+    if (entry.isDirectory()) copyShippedDirSync(src, dst);
+    else fs.copyFileSync(src, dst);
   }
 }
 

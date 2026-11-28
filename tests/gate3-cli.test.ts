@@ -5,6 +5,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { copyShippedDir } from "./helpers.ts";
 
 const execFileAsync = promisify(execFile);
 const PROJECT_ROOT = path.resolve(import.meta.dirname, "..");
@@ -18,8 +19,8 @@ describe("gate 3: cli start", () => {
     const root = await fsp.mkdtemp(path.join(os.tmpdir(), "gate3-"));
     // "Only config and secrets present": copy config + autonomy; secrets dir
     // is created by the harness itself.
-    await copyDir(path.join(PROJECT_ROOT, "config"), path.join(root, "config"));
-    await copyDir(path.join(PROJECT_ROOT, "autonomy"), path.join(root, "autonomy"));
+    await copyShippedDir(path.join(PROJECT_ROOT, "config"), path.join(root, "config"));
+    await copyShippedDir(path.join(PROJECT_ROOT, "autonomy"), path.join(root, "autonomy"));
 
     const started = Date.now();
     const { stdout } = await execFileAsync(
@@ -53,8 +54,8 @@ describe("gate 3: cli start", () => {
 
   it("renders a 3–6 line status reply (goal §2.6)", async () => {
     const root = await fsp.mkdtemp(path.join(os.tmpdir(), "gate3b-"));
-    await copyDir(path.join(PROJECT_ROOT, "config"), path.join(root, "config"));
-    await copyDir(path.join(PROJECT_ROOT, "autonomy"), path.join(root, "autonomy"));
+    await copyShippedDir(path.join(PROJECT_ROOT, "config"), path.join(root, "config"));
+    await copyShippedDir(path.join(PROJECT_ROOT, "autonomy"), path.join(root, "autonomy"));
     const { stdout } = await execFileAsync(
       "npx",
       ["tsx", "src/orchestrator/cli.ts", "start", "Map the failing test matrix.", "--root", root],
@@ -74,12 +75,3 @@ describe("gate 3: cli start", () => {
   }, 90_000);
 });
 
-async function copyDir(from: string, to: string): Promise<void> {
-  await fsp.mkdir(to, { recursive: true });
-  for (const entry of await fsp.readdir(from, { withFileTypes: true })) {
-    const src = path.join(from, entry.name);
-    const dst = path.join(to, entry.name);
-    if (entry.isDirectory()) await copyDir(src, dst);
-    else await fsp.copyFile(src, dst);
-  }
-}

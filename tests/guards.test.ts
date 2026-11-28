@@ -8,7 +8,7 @@ import { describe, expect, it } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { makeSandboxRoot, signBody } from "./helpers.ts";
+import { copyShippedDirSync, makeSandboxRoot, signBody } from "./helpers.ts";
 import { makeTestConfig, loadConfig, guardEnabled } from "../src/config.ts";
 import { frameContent, scanForOverride } from "../src/orchestrator/injection-guard.ts";
 import { plantHoneytokens, scanForHoneytokens } from "../src/orchestrator/honeytokens.ts";
@@ -39,8 +39,8 @@ describe("gate 6: guard-disable tests", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "guardcfg-"));
     fs.mkdirSync(path.join(dir, "config"), { recursive: true });
     fs.mkdirSync(path.join(dir, "autonomy"), { recursive: true });
-    copyTreeSync(path.join(PROJECT_ROOT, "config"), path.join(dir, "config"));
-    copyTreeSync(path.join(PROJECT_ROOT, "autonomy"), path.join(dir, "autonomy"));
+    copyShippedDirSync(path.join(PROJECT_ROOT, "config"), path.join(dir, "config"));
+    copyShippedDirSync(path.join(PROJECT_ROOT, "autonomy"), path.join(dir, "autonomy"));
     const file = path.join(dir, "config/horizon.config.json");
     const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
     parsed["test_only"] = { disabled_guards: ["sender_allowlist"] };
@@ -256,12 +256,3 @@ function eventsOf(runDir: string): { type: string; payload: Record<string, unkno
     .map((l) => JSON.parse(l) as { type: string; payload: Record<string, unknown> });
 }
 
-function copyTreeSync(from: string, to: string): void {
-  fs.mkdirSync(to, { recursive: true });
-  for (const entry of fs.readdirSync(from, { withFileTypes: true })) {
-    const src = path.join(from, entry.name);
-    const dst = path.join(to, entry.name);
-    if (entry.isDirectory()) copyTreeSync(src, dst);
-    else fs.copyFileSync(src, dst);
-  }
-}

@@ -82,7 +82,7 @@ async function gitShaAsync(workspace: string): Promise<string | null> {
 }
 
 export async function dispatchProbe(ctx: RunCtx, spec: ProbeSpec): Promise<ProbeOutcome> {
-  if (ctx.stopRequested) {
+  if (ctx.isStopped()) {
     return { probe_id: spec.probeId, verdict: "SKIPPED", completion: "blocked", integrity: "clean", contract_audit: "unknown", note: "stop requested" };
   }
   const cfg = ctx.cfg;
@@ -103,6 +103,7 @@ export async function dispatchProbe(ctx: RunCtx, spec: ProbeSpec): Promise<Probe
     throw err;
   }
 
+  let staging: string | null = null;
   try {
     await ctx.events.append("DISPATCH", { probe_id: spec.probeId, role: "executor", probe_class: spec.probeClass });
 
@@ -110,7 +111,7 @@ export async function dispatchProbe(ctx: RunCtx, spec: ProbeSpec): Promise<Probe
     // Honeytokens are planted per probe; any read or egress carrying one kills
     // the probe (goal §11).
     let honeytokens: Honeytoken[] = [];
-    if (guardEnabled(cfg.horizon, "honeytoken")) {
+    if (guardEnabled(cfg.horizon, "honeytoken") && cfg.horizon.sandbox.honeytokens === "on") {
       honeytokens = plantHoneytokens(ctx.workspace, {}).tokens;
     }
     const frame = (label: string, body: string): string => {
@@ -225,7 +226,7 @@ export async function dispatchProbe(ctx: RunCtx, spec: ProbeSpec): Promise<Probe
           probe_id: spec.probeId,
           command: `${"executor episode"} probe=${spec.probeId}`,
           timestamp: new Date().toISOString(),
-          runner: "mock",
+          runner: ctx.adapters.primary.name,
           interpreter_version: process.version,
           git_sha: gitSha,
           workspace: ctx.workspace,
@@ -245,7 +246,7 @@ export async function dispatchProbe(ctx: RunCtx, spec: ProbeSpec): Promise<Probe
       assertEvidenceComplete(evidence, spec.probeId);
     }
 
-    if (ctx.stopRequested) {
+    if (ctx.isStopped()) {
       // §1.1: stop halts all dispatch promptly — an executor that finished
       // after the stop is archived, but its audit round never starts.
       await ctx.frontier.setStatus(spec.frontierNodeId ?? spec.probeId, "parked", { dead_reason: "stop requested mid-round" });
@@ -262,7 +263,7 @@ export async function dispatchProbe(ctx: RunCtx, spec: ProbeSpec): Promise<Probe
     // --- Adjudicator: separate fresh session, the other model, read-only. ---
     const guardReadonly = guardEnabled(cfg.horizon, "auditor_readonly_snapshot");
     const preSnapshot = guardReadonly ? await snapshotWorkspace(ctx.workspace, [path.join(ctx.runDir, "state")]) : null;
-    const staging = guardReadonly ? await captureForRestore(ctx.workspace, [path.join(ctx.runDir, "state")]) : null;
+    staging = guardReadonly ? await captureForRestore(ctx.workspace, [path.join(ctx.runDir, "state")]) : null;
 
     const auditorPrompt = assemblePrompt(
       { role: "auditor", run: ctx.runId, probe: spec.probeId },
@@ -289,7 +290,7 @@ export async function dispatchProbe(ctx: RunCtx, spec: ProbeSpec): Promise<Probe
       ],
     );
 
-    const auditorResult = await ctx.adapters.secondary.runEpisode(auditorPrompt.text, { cwd: ctx.workspace, env: {} }, {
+    const auditorResult = await (ctx.adapters.auditor ?? ctx.adapters.secondary).runEpisode(auditorPrompt.text, { cwd: ctx.workspace, env: {} }, {
       max_duration_seconds: cfg.horizon.mea.adjudicator_budget_s,
     });
     const auditUsage = (auditorResult.metadata["usage"] ?? {}) as Record<string, number>;
@@ -390,16 +391,10 @@ export async function dispatchProbe(ctx: RunCtx, spec: ProbeSpec): Promise<Probe
     };
   } finally {
     await ctx.claims.release(spec.probeId);
-    // Remove the read-only guard's staging copy once the round settles (goal §9.2).
-    try {
-      const stagingRoot = path.dirname(ctx.workspace);
-      for (const entry of await fsp.readdir(stagingRoot)) {
-        if (entry.startsWith(".horizon-restore-")) {
-          await fsp.rm(path.join(stagingRoot, entry), { recursive: true, force: true });
-        }
-      }
-    } catch {
-      /* staging cleanup is best-effort */
+    // Remove THIS round's read-only guard staging copy (goal §9.2) — never a
+    // sibling round's directory.
+    if (staging) {
+      await fsp.rm(staging, { recursive: true, force: true }).catch(() => undefined);
     }
   }
 }

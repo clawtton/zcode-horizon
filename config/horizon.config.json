@@ -107,7 +107,8 @@
       "disk_mb": 10240,
       "wall_time_s": 1800
     },
-    "idle_lane": "off"
+    "idle_lane": "off",
+    "honeytokens": "off"
   },
   "toolchain": {
     "allowed_toolchains": [
@@ -167,6 +168,31 @@
     "watchdog.class_repeat": "goal \u00a712.3 (3)",
     "watchdog.max_trips": "goal \u00a712.3 (default 5)",
     "watchdog.out_of_envelope_escalate": "goal \u00a712.3 (more than 2 consecutive)",
-    "toolchain.allowed_toolchains": "goal \u00a78 runner list"
+    "toolchain.allowed_toolchains": "goal \u00a78 runner list",
+    "models.premium": "goal \u00a75 role separation: higher-intelligence planner/reviewer lane is provider-agnostic (any OpenAI/Anthropic-compatible API); tool-less packets only; disabled by default pending operator opt-in and caps",
+    "sandbox.honeytokens": "goal \u00a711 honeytokens; default off on real project paths to avoid planting decoys in operator workspaces"
+  },
+  "models": {
+    "mode": "mock",
+    "premium": {
+      "enabled": false,
+      "api_style": "openai-chat",
+      "base_url": "https://api.openai.com/v1",
+      "model": "",
+      "api_key_env": "HORIZON_PREMIUM_API_KEY",
+      "max_output_tokens": 4096,
+      "timeout_s": 240,
+      "max_packet_chars": 60000,
+      "roles": {
+        "planner": true,
+        "auditor": true
+      }
+    },
+    "zcode_live": {
+      "bin": "zcode",
+      "provider_config_file": "",
+      "credential_secret_file": "",
+      "data_base_root": ""
+    }
   }
 }

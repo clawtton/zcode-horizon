@@ -4,6 +4,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { loadConfig } from "../config.ts";
 import { MockAdapter } from "../models/mock.ts";
+import { ZCodeAdapter } from "../models/zcode.ts";
+import { PremiumTextAdapter } from "../models/premium.ts";
+import type { AgentAdapter } from "../models/adapter.ts";
 import { RunService } from "../api/runs.ts";
 import { createServer } from "./server.ts";
 
@@ -56,6 +59,51 @@ function usage(): string {
   ].join("\n");
 }
 
+
+/** Adapter factory — goal §8. mock = offline gates; zcode-live = GLM via the
+ * supported ZCode CLI (primary executes, secondary audits in plan mode).
+ * premium (any OpenAI/Anthropic-compatible API) overlays the planner and
+ * auditor lanes when enabled; it is tool-less text packets only and fails
+ * closed when its key env is missing. */
+function buildAdapters(cfg: ReturnType<typeof loadConfig>): {
+  primary: AgentAdapter;
+  secondary: AgentAdapter;
+  planner?: AgentAdapter;
+  auditor?: AgentAdapter;
+} {
+  let primary: AgentAdapter;
+  let secondary: AgentAdapter;
+  if (cfg.horizon.models.mode === "zcode-live") {
+    const z = cfg.horizon.models.zcode_live;
+    if (!z.provider_config_file || !z.credential_secret_file || !z.data_base_root) {
+      throw new Error("models.mode=zcode-live requires models.zcode_live.{provider_config_file,credential_secret_file,data_base_root}");
+    }
+    primary = new ZCodeAdapter(
+      { bin: z.bin, mode: "yolo", providerConfigFile: z.provider_config_file, credentialSecretFile: z.credential_secret_file, dataBaseRoot: z.data_base_root },
+      "-executor",
+    );
+    secondary = new ZCodeAdapter(
+      { bin: z.bin, mode: "plan", providerConfigFile: z.provider_config_file, credentialSecretFile: z.credential_secret_file, dataBaseRoot: z.data_base_root },
+      "-auditor",
+    );
+  } else {
+    primary = new MockAdapter({ model: cfg.horizon.mea.primary_model });
+    secondary = new MockAdapter({ model: cfg.horizon.mea.secondary_model });
+  }
+  const adapters: ReturnType<typeof buildAdapters> = { primary, secondary };
+  const prem = cfg.horizon.models.premium;
+  if (prem.enabled) {
+    try {
+      const premium = new PremiumTextAdapter(prem);
+      if (prem.roles.planner) adapters.planner = premium;
+      if (prem.roles.auditor) adapters.auditor = premium;
+    } catch (err) {
+      console.error(`premium lane disabled: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  return adapters;
+}
+
 export function main(argv: string[]): number {
   const args = parseArgs(argv);
   const root = path.resolve(args.flags["root"] ?? process.env["HORIZON_ROOT"] ?? process.cwd());
@@ -73,13 +121,11 @@ export function main(argv: string[]): number {
         return 2;
       }
       if (args.flags["live"]) {
-        console.error("live mode requires the ZCode adapter + proxy (phase: src/models/zcode.ts); gate 8 is manual and spends budget");
+        console.error("live execution is enabled via config models.mode=\"zcode-live\" + models.premium (if desired) — not a CLI flag; costs real quota");
         return 1;
       }
       const started = Date.now();
-      const primary = new MockAdapter({ model: cfg.horizon.mea.primary_model });
-      const secondary = new MockAdapter({ model: cfg.horizon.mea.secondary_model });
-      const service = new RunService(cfg, { primary, secondary }, { runsRoot: path.join(root, "runs") });
+      const service = new RunService(cfg, buildAdapters(cfg), { runsRoot: path.join(root, "runs") });
       const handle = service.createOperatorRun({ text, chat_id: "cli", sender_id: "cli-operator" });
       // Fast ack already satisfied: print the run id immediately (goal §2.2).
       process.stdout.write(
@@ -112,7 +158,7 @@ export function main(argv: string[]): number {
       return -1; // exit decided asynchronously
     }
     case "serve": {
-      const service = new RunService(cfg, { primary: new MockAdapter({ model: cfg.horizon.mea.primary_model }), secondary: new MockAdapter({ model: cfg.horizon.mea.secondary_model }) }, { runsRoot: path.join(root, "runs") });
+      const service = new RunService(cfg, buildAdapters(cfg), { runsRoot: path.join(root, "runs") });
       const port = Number(args.flags["port"] ?? 8790);
       const host = args.flags["host"] ?? "127.0.0.1";
       createServer(cfg, service, { port, host });

@@ -20,18 +20,19 @@ Environment=HORIZON_ROOT=/opt/zcode-horizon
 # Single orchestrator process per host, enforced with a pidfile lock (goal §7).
 ExecStart=/usr/bin/npx tsx src/orchestrator/cli.ts serve --port 8790
 ExecStartPost=/bin/sh -c 'sleep 1'
-# Resume every live run from the newest checkpoint, no human action (§12.1).
-ExecStartPre=/opt/zcode-horizon/bin/resume-live-runs.sh
+# TODO(§12.1): startup resume is not yet implemented in the CLI — recovery of
+# in-flight runs from state/ requires the durable-worker milestone. Do not
+# fake it with a script that only prints status.
 Restart=always
 # Backoff: StartLimitIntervalSec/StartLimitBurst + RestartSec give the
 # exponential-ish backoff systemd recommends.
 RestartSec=5s
 StartLimitIntervalSec=300
 StartLimitBurst=10
-# Sandbox/boundary defaults (goal §11): secrets via systemd credentials,
-# never environment files from the repo.
-LoadCredential=hmac.key:/etc/zcode-horizon/hmac.key
-LoadCredential=zlcode-secret:/etc/zcode-horizon/zcode-credential-secret
+# TODO(§11): the app does not yet read systemd LoadCredential paths — secrets
+# are provisioned at <root>/secrets/hmac.key (0600, root-owned) until the
+# credential-store loader is implemented. Do not re-enable these mounts before
+# that loader exists; a mounted secret the app ignores is worse than none.
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

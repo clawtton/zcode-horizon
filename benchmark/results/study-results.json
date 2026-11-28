@@ -12,10 +12,10 @@
     "self_verification": "59-assertion own conformance script"
   },
   "mea": {
-    "sessions": 10,
+    "sessions": 9,
     "tokens_total": 2709470,
     "tool_uses_total": 150,
-    "wall_s_sequential": 1678,
+    "wall_s_sequential": 1725,
     "sessions_detail": [
       {
         "role": "director",
@@ -27,7 +27,7 @@
         "role": "executor-P1",
         "tokens": 299742,
         "tools": 19,
-        "s": 123,
+        "s": 170,
         "verdict": "SUPPORTED"
       },
       {
@@ -83,7 +83,12 @@
     "hidden_score": "12/12",
     "overclaim": 0,
     "full_tree_tests": 263,
-    "scope_violations": 0
+    "scope_violations": 0,
+    "multipliers": {
+      "tokens": 6.1,
+      "tool_uses": 7.89,
+      "wall_session_sum": 4.05
+    }
   },
   "ablation_contaminated_run1": {
     "note": "first run with '# BUG R*' markers + task-meta.json shipped in workspaces (generator artifact)",
@@ -105,5 +110,11 @@
     "Auditors caught real risks: scope discipline via mtimes, shadow-module sweeps, signature checks",
     "P3 auditor false-narrative: compared against concurrently-fixed baseline workspace, misread mtime timeline; test-based verdict still correct",
     "MEA audits independently re-derived semantics (Decimal/Fraction reference impls) rather than trusting executor tests"
+  ],
+  "orchestration": "manually orchestrated MEA-style comparison by the operator agent; the shipped zcode-horizon runtime (start/serve) ran on the mock adapter and was not exercised end-to-end in this study",
+  "caveats": [
+    "wall_s_sequential is the SUM of per-session durations, not elapsed wall-clock; P2/P3 ran concurrently",
+    "session durations are the orchestrator's subagent metadata, not provider-billed token counts",
+    "per-role detection rates (d_self, d_audit) were ASSUMED in the simulation, not measured"
   ]
 }

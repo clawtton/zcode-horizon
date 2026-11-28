@@ -217,12 +217,19 @@ export async function captureForRestore(
       if (entry.isDirectory()) {
         await fsp.mkdir(target, { recursive: true });
         stack.push(full);
+      } else if (entry.isSymbolicLink()) {
+        // Staged copy preserves symlinks so restore can recreate them.
+        await fsp.mkdir(path.dirname(target), { recursive: true });
+        const link = await fsp.readlink(full);
+        await fsp.symlink(link, target).catch(async () => {
+          await fsp.rm(target, { force: true });
+          await fsp.symlink(link, target);
+        });
       } else if (entry.isFile()) {
-        const stat = await fsp.stat(full);
-        if (stat.size <= MAX_DIGEST_FILE_BYTES) {
-          await fsp.mkdir(path.dirname(target), { recursive: true });
-          await fsp.copyFile(full, target);
-        }
+        // Capture every file: a size cap would leave large files unbacked and
+        // restore would delete data it never captured.
+        await fsp.mkdir(path.dirname(target), { recursive: true });
+        await fsp.copyFile(full, target);
       }
     }
   }

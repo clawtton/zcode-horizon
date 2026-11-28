@@ -22,6 +22,7 @@ export interface CheckpointManifest {
   epoch: number;
   written_at: string;
   files: Record<string, string>; // rel path → sha256
+  bytes: Record<string, number>; // rel path → size at checkpoint time
 }
 
 export function hashStateTree(runDir: string, files: readonly string[] = CHECKPOINT_FILES): string {
@@ -39,12 +40,17 @@ export class CheckpointStore {
 
   /** Write the manifest (atomic, fsync'd) and return it. */
   async write(epoch: number, now: Date = new Date()): Promise<CheckpointManifest> {
-    const manifest: CheckpointManifest = { epoch, written_at: now.toISOString(), files: {} };
+    const manifest: CheckpointManifest = { epoch, written_at: now.toISOString(), files: {}, bytes: {} };
     for (const rel of CHECKPOINT_FILES) {
       const file = path.join(this.runDir, rel);
-      manifest.files[rel] = fs.existsSync(file)
-        ? createHash("sha256").update(await fsp.readFile(file)).digest("hex")
-        : "absent";
+      if (fs.existsSync(file)) {
+        const contents = await fsp.readFile(file);
+        manifest.files[rel] = createHash("sha256").update(contents).digest("hex");
+        manifest.bytes[rel] = contents.length;
+      } else {
+        manifest.files[rel] = "absent";
+        manifest.bytes[rel] = 0;
+      }
     }
     await writeAtomic(path.join(this.runDir, "state/checkpoints/latest.json"), JSON.stringify(manifest, null, 2) + "\n");
     return manifest;
@@ -62,16 +68,26 @@ export class CheckpointStore {
     }
     for (const [rel, digest] of Object.entries(manifest.files)) {
       const file2 = path.join(this.runDir, rel);
+      const expectedBytes = manifest.bytes[rel] ?? -1;
       if (!fs.existsSync(file2)) {
         if (digest === "absent") continue;
         return { ok: false, matches: false, manifest };
       }
-      const current = createHash("sha256").update(await fsp.readFile(file2)).digest("hex");
-      if (rel === "state/events.jsonl" || rel === "state/task-state.json") {
-        // Append-only files may have grown after the last checkpoint; a prefix
-        // match is coherent (§7: --resume reconstructs exactly from these).
-        if (!digest.startsWith(current.slice(0, 0)) && current !== digest) continue; // grown is fine
-      } else if (current !== digest) {
+      const currentBuf = await fsp.readFile(file2);
+      const current = createHash("sha256").update(currentBuf).digest("hex");
+      if (digest === "absent" || expectedBytes < 0) {
+        return { ok: false, matches: false, manifest };
+      }
+      if (currentBuf.length === expectedBytes) {
+        // Same size: full digest must match.
+        if (current !== digest) return { ok: false, matches: false, manifest };
+      } else if (rel === "state/events.jsonl" && currentBuf.length > expectedBytes) {
+        // The append-only event log may have grown after the last checkpoint;
+        // the recorded prefix must match byte-for-byte (§7).
+        const prefix = createHash("sha256").update(currentBuf.subarray(0, expectedBytes)).digest("hex");
+        if (prefix !== digest) return { ok: false, matches: false, manifest };
+      } else {
+        // Shrunk, or a rewritten (non-append-only) file changed content.
         return { ok: false, matches: false, manifest };
       }
     }

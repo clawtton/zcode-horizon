@@ -174,6 +174,19 @@ Host candidates tried in order: `zcode-horizon` (container DNS), `172.20.0.1`,
 
 ---
 
+## Implementation status (read before trusting any command)
+
+| Surface | Status |
+|---|---|
+| MEA loop, contracts, task state, events, claims, control bus | **implemented** (offline mock adapter) |
+| HTTP API, CLI, Rakazo bridge, status/stop/amend | **implemented** (mock execution; bridge verified end-to-end) |
+| Premium planner/reviewer lane (any OpenAI/Anthropic-compatible API) | **implemented, offline-tested** — `models.premium`; fails closed without a key |
+| ZCode live adapter (`models.mode=zcode-live`) | **implemented, NOT live-verified** — this build's `zcode` binary is the desktop app; `-p` produced no stream-json pilot output |
+| Durable async worker, stop-fencing drain, startup resume | **partial** — stop fences in-flight rounds; dispatch is still intake-probes-only; no crash-recovery worker yet |
+| Off-peak scheduler, quota poller | **logic implemented**; not wired to the live dispatcher; handoff budget state is a placeholder |
+| Dry-run / simulate | regression coverage of helpers — **not** production-lifecycle proof (several sections assert fixtures) |
+| Benchmark + paper | one manually orchestrated case study (parity at 6.1× tokens); simulation is hypothetical |
+
 ## Repo map
 
 | Path | Role |

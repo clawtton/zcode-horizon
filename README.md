@@ -51,6 +51,13 @@ networking gotchas, the instruction template, and the two-side E2E verification)
 
 ---
 
+## Implementation status (honest)
+
+- **Works offline, tested**: MEA loop on the mock adapter, signed API, CLI, Rakazo bridge, event/control/claims/checkpoint machinery, premium planner/reviewer lane (any OpenAI/Anthropic-compatible API — see [`docs/two-lane-design.md`](./docs/two-lane-design.md)).
+- **Implemented, not live-verified**: the ZCode adapter (this desktop build's `zcode` binary is not a headless CLI; `-p` produced no stream-json output in a pilot).
+- **Partial**: async durable dispatch (intake probes dispatch async; stop fences in-flight rounds; full crash-recovery worker pending), scheduler-to-dispatcher wiring, startup resume.
+- The published case study was **manually orchestrated** (subagent tool, not the shipped runtime); see the paper's Errata.
+
 ## How a run works
 
 ```

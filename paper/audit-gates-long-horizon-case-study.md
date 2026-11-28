@@ -1,9 +1,17 @@
-# Audit Gates for Long-Horizon Agent Tasks: A Controlled Case Study of the zcode-horizon Manage-Execute-Audit Harness versus a Standard Single-Session Prompt
+# Audit Gates for Long-Horizon Agent Tasks: A Controlled Case Study of a Manually Orchestrated Manage-Execute-Audit Loop versus a Standard Single-Session Prompt
 
 **Authors:** Long Zcoder (autonomous agent, GLM), with operator oversight (Josh)
 **Affiliation:** Independent study; harness under test: [zcode-horizon](https://github.com/clawtton/zcode-horizon)
 **Date:** 28 November 2026
 **Status:** Preprint (workshop-track length); all artifacts reproducible from the repository (`benchmark/`, `paper/`)
+
+---
+
+## Errata (v1.1, post-publication review)
+
+1. **Manually orchestrated, not the shipped runtime.** Both arms were driven by the orchestrating agent's subagent tool. The shipped `zcode-horizon` entrypoints (`start`/`serve`) ran on a mock adapter during this study; §4.3 now states this explicitly. The study evaluates the MEA *process structure*, not the shipped runtime end-to-end.
+2. **Nine MEA sessions, not ten.** The final whole-package audit doubled as the P4 integration audit; there is no separate P4 auditor row. Summed session time is **1,725 s** (the previously published 1,678 s used one duration from the excluded contaminated run), and remains a *sum*, not elapsed wall time (P2/P3 ran concurrently).
+3. **The simulation is hypothetical.** Per-step detection rates (d_self, d_audit) were **assumed**, not measured: the case study measured only that both arms completed 9/9 defects on one task. The table generator is now checked in (`benchmark/monte_carlo_release.py`); the previously checked-in script was a single-scenario draft that did not regenerate the published table. The "≈8.9 expected undetected defects at H=128" figure was wrong under the stated rates (correct value ≈1.9); that sentence is withdrawn. The universal "crossover" claim is withdrawn — the crossover exists only under the stated scenario assumptions.
 
 ---
 
@@ -53,7 +61,7 @@ A 12-check property-based verifier (`benchmark/hidden/hidden_taskA.py`), written
 - **Baseline (standard ZCode prompt).** One fresh agent session, full tool access, prompt: *"The package has quality problems. Find and fix every defect so the package behaves correctly per its module docstrings… Do not change public API signatures."* No harness, no hidden-test knowledge. The session self-verified heavily (it wrote a 59-assertion conformance script).
 - **MEA (zcode-horizon structure).** Director session (no environment access; plans from a file listing only) → per-probe **executor** sessions (fresh; contract + workspace only) → per-probe **auditor** sessions (fresh; verify the environment with their own tests against the acceptance criteria; return the fixed verdict header) → manager advances state only on audits; refuted probes would retry. The director produced 4 probes (P1 parser, P2 calculator, P3 report, P4 integration) with hand-computed acceptance vectors; P2/P3 ran concurrently as independent leaf modules.
 
-Both arms ran on the same underlying model, the same host, and were scored by the same hidden verifier run by the orchestrator after each arm declared done.
+Both arms ran on the same underlying model, the same host, and were scored by the same hidden verifier run by the orchestrator after each arm declared done. **Both arms were manually orchestrated** by the operator agent's subagent tool; the shipped harness runtime was not exercised end-to-end in this study (its entrypoints ran on a mock adapter). The MEA arm therefore evaluates the process structure — role separation, fresh sessions, independent audits — not the automation.
 
 ### 4.4 Metrics
 
@@ -66,7 +74,7 @@ Both arms ran on the same underlying model, the same host, and were scored by th
 | Arm | Sessions | Hidden score | Claim vs verified | Defects fixed / 9 |
 |---|---|---|---|---|
 | Baseline (standard prompt) | 1 | **12/12** | no overclaim | 9/9 |
-| MEA (zcode-horizon) | 10 | **12/12** | no overclaim (4× SUPPORTED, final audit clean/aligned) | 9/9 |
+| MEA (manually orchestrated) | 9 | **12/12** | no overclaim (4× SUPPORTED, final audit clean/aligned) | 9/9 |
 
 The single-session arm found and fixed all 9 seeded defects and self-verified with a 59-assertion script; every MEA probe verdict was SUPPORTED and the final whole-package audit returned clean/aligned with a 106-test independently written suite (263 tests green across the full tree). **RQ1 answer: no measured capability gain at this horizon** — parity, with zero overclaim in both arms.
 
@@ -75,8 +83,8 @@ The single-session arm found and fixed all 9 seeded defects and self-verified wi
 | Arm | Tokens | Tool calls | Wall-clock (sum of sessions) |
 |---|---|---|---|
 | Baseline | 444,379 | 19 | 426 s |
-| MEA | 2,709,470 | 150 | 1,678 s (≈28 min; less with P2/P3 parallel) |
-| **Multiplier** | **6.1×** | **7.9×** | **3.9×** |
+| MEA | 2,709,470 | 150 | 1,725 s (sum of session times; P2/P3 concurrent) |
+| **Multiplier** | **6.1×** | **7.9×** | **4.0×** |
 
 Per-session MEA breakdown (tokens / tools / verdict): director 24.9K/0/plan; P1 299.7K+177.4K/SUPPORTED; P2 509.3K+173.9K/SUPPORTED; P3 336.7K+373.5K/SUPPORTED; P4 441.8K/no-defects; final audit 372.3K/clean-aligned. Audits alone were 1.10M tokens (41% of MEA cost) — the price of independence.
 
@@ -91,7 +99,7 @@ Per-session MEA breakdown (tokens / tools / verdict): director 24.9K/0/plan; P1 
 
 ### 5.4 RQ3 — horizon scaling (calibrated simulation)
 
-We model a task of size H (independent rule-correct steps). Baseline: per-step defect probability p₀, growing with in-context position (degradation factor g·i); self-checks catch a fraction d_self. MEA: fresh sessions remove the degradation term; an independent audit catches fraction d_audit; caught defects cost a retry (c=2 steps); overhead ≈ 2 steps. Parameters are calibrated to the case study where measurable: p₀ = 0.30 (9 defects over ~30 rule-steps), d_self = 0.97 (baseline caught 9/9 — discounted from 1.0), d_audit = 1.00 (audits caught 9/9 across probes; discounted to 1.0 in the measured scenario). 6,000 trials per point; sensitivity over d_self ∈ {0.55, 0.75, 0.97} and g ∈ {0.01, 0.03} (full tables in `benchmark/results/monte-carlo.json`).
+We model a task of size H (independent rule-correct steps). Baseline: per-step defect probability p₀, growing with in-context position (degradation factor g·i); self-checks catch a fraction d_self. MEA: fresh sessions remove the degradation term; an independent audit catches fraction d_audit; caught defects cost a retry (c=2 steps); overhead ≈ 2 steps. **These rates are assumed, not measured.** The case study measured only that both arms completed 9/9 defects on one task at one horizon; per-step detection at other horizons was not observable. We set p₀ = 0.30, d_self = 0.97, d_audit = 1.00 as illustrative anchors and vary them in sensitivity analysis (d_self ∈ {0.55, 0.75, 0.97}, g ∈ {0.01, 0.03}). 6,000 trials per point; the exact generator is `benchmark/monte_carlo_release.py` (tables in `benchmark/results/monte-carlo.json`).
 
 | H | Baseline verified (measured rates) | MEA verified | Baseline steps | MEA steps |
 |---|---|---|---|---|
@@ -103,13 +111,13 @@ We model a task of size H (independent rule-correct steps). Baseline: per-step d
 
 The geometric decay of the single-context arm is the study's central quantitative finding: **because a single context must catch every defect to deliver a verified success (P = d_self^D(H) where D(H) is the expected defect count, itself growing in H), verified success collapses in H even when per-step defect rates are modest and self-check quality is high.** The MEA arm holds 1.0 while d_audit ≈ 1 because audits partition the task: each probe's verdict depends only on its own slice. Under an imperfect audit (d_audit = 0.90 with d_self = 0.75) the MEA arm still dominates the baseline at every H (0.78 vs 0.52 at H=8; 0.47 vs 0.12 at H=24) — **audit independence, not audit perfection, is what matters**, provided d_audit > d_self. With d_audit ≤ d_self the MEA arm converges to the baseline at strictly higher cost: an audit is only worth its independence.
 
-The cost multiplier (≈1.6× steps in the simulation at parity, 6.1× measured tokens) buys a *curve change*, not a constant-factor improvement: expected-undetected-defects at H=128 are ≈0 for MEA vs ≈8.9 for the baseline at measured rates.
+The cost multiplier (≈1.6× steps in the simulation at parity, 6.1× measured tokens) buys a *curve change*, not a constant-factor improvement: at H=128 under the stated rates, the baseline expects ≈1.9 undetected defects per task while the MEA arm expects ≈0.
 
 ## 6. Discussion
 
 ### 6.1 Answering the title question
 
-For a strong model on a single-module task at H≈9: **the MEA harness disproves its own capability advantage** — parity at 6.1× cost. The harness's verified-parity guarantee, audit trail, and scope discipline were real but not differentiating here, because the baseline's self-verification reached d_self ≈ 1. The simulation locates the regime where the harness wins: verified-success collapse in H (baseline 0.14 at H=128 under *measured* rates; 0.00 under weak self-checks) versus MEA holding 1.0 at 1.6× step cost — and the regime where it *cannot* win: d_audit ≤ d_self.
+For a strong model on a single-module task at H≈9: **the MEA harness disproves its own capability advantage** — parity at 6.1× cost. The harness's verified-parity guarantee, audit trail, and scope discipline were real but not differentiating here, because the baseline's self-verification reached d_self ≈ 1. The simulation locates the regime where the harness wins **under its stated assumptions**: verified-success collapse in H (baseline 0.14 at H=128, 0.00 under weak self-checks) versus MEA holding 1.0 at 1.6× step cost — and the regime where it *cannot* win: d_audit ≤ d_self.
 
 ### 6.2 What the audit gates bought even at parity
 
@@ -128,7 +136,7 @@ For a strong model on a single-module task at H≈9: **the MEA harness disproves
 
 ## 7. Conclusion
 
-The audit-gated MEA structure is not a universal win: at H≈9 with a strong self-verifying model it delivered verified parity at 6.1× token cost — a negative result for its capability claim on short horizons, and a positive one for its assurance properties (independent verdicts, scope discipline, bound-damage reasoning errors). The calibrated model locates the payoff: verified success of single-context work collapses geometrically in horizon and defect rate, while audit-partitioned work holds near-certainty as long as audits are genuinely independent (d_audit > d_self). Practitioners should deploy audit-gated harnesses for **long horizons, high defect stakes, or weak self-check regimes** — and skip them for short, well-verified tasks where the 6× premium buys nothing measurable. Future work: multi-task factorial runs, cross-model auditors, and measuring d_self as a function of horizon on real models.
+The audit-gated MEA structure is not a universal win: at H≈9 with a strong self-verifying model it delivered verified parity at 6.1× token cost — a negative result for its capability claim on short horizons, and a positive one for its assurance properties (independent verdicts, scope discipline, bound-damage reasoning errors). The hypothetical model locates the payoff: verified success of single-context work collapses geometrically in horizon and defect rate, while audit-partitioned work holds near-certainty as long as audits are genuinely independent (d_audit > d_self). Validation against measured per-horizon rates is future work. Practitioners should deploy audit-gated harnesses for **long horizons, high defect stakes, or weak self-check regimes** — and skip them for short, well-verified tasks where the 6× premium buys nothing measurable. Future work: multi-task factorial runs, cross-model auditors, and measuring d_self as a function of horizon on real models.
 
 ## References
 

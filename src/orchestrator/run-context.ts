@@ -22,9 +22,9 @@ export interface RunCtx {
   taskState: TaskStateStore;
   knowledge: KnowledgeStore;
   frontier: FrontierStore;
-  adapters: { primary: AgentAdapter; secondary: AgentAdapter };
-  stopRequested: boolean;
-  paused: boolean;
+  adapters: { primary: AgentAdapter; secondary: AgentAdapter; planner?: AgentAdapter; auditor?: AgentAdapter };
+  isStopped: () => boolean;
+  isPaused: () => boolean;
   /** Contract after expansion; provisional before. */
   contract: unknown;
   /** §3.6 autonomy audit-trail append. */

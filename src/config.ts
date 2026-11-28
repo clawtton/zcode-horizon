@@ -104,7 +104,40 @@ const HorizonConfigFile = z.object({
       wall_time_s: z.number(),
     }),
     idle_lane: z.enum(["off", "on"]),
+    honeytokens: z.enum(["off", "on"]).default("off"),
   }),
+  models: z
+    .object({
+      /** mock = offline gates; zcode-live = GLM via the supported ZCode CLI. */
+      mode: z.enum(["mock", "zcode-live"]).default("mock"),
+      /** Higher-intelligence planner/reviewer lane: any OpenAI-compatible or
+       * Anthropic-compatible API (OpenAI, Claude, Gemini-compat). Tool-less:
+       * text packets in, findings out — never an execution path. */
+      premium: z
+        .object({
+          enabled: z.boolean().default(false),
+          api_style: z.enum(["openai-chat", "anthropic-messages"]).default("openai-chat"),
+          base_url: z.string().default("https://api.openai.com/v1"),
+          model: z.string().default(""),
+          api_key_env: z.string().default("HORIZON_PREMIUM_API_KEY"),
+          max_output_tokens: z.number().default(4096),
+          timeout_s: z.number().default(240),
+          max_packet_chars: z.number().default(60000),
+          roles: z
+            .object({ planner: z.boolean().default(true), auditor: z.boolean().default(true) })
+            .default({ planner: true, auditor: true }),
+        })
+        .default({ enabled: false }),
+      zcode_live: z
+        .object({
+          bin: z.string().default("zcode"),
+          provider_config_file: z.string().default(""),
+          credential_secret_file: z.string().default(""),
+          data_base_root: z.string().default(""),
+        })
+        .default({}),
+    })
+    .default({}),
   toolchain: z.object({
     allowed_toolchains: z.array(z.string()),
     package_registries: z.array(z.string()),

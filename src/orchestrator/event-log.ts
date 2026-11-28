@@ -143,18 +143,32 @@ export class EventLog {
     await fsp.mkdir(path.dirname(this.file), { recursive: true });
     try {
       const raw = await fsp.readFile(this.file, "utf8");
-      for (const line of raw.split("\n")) {
+      const lines = raw.split("\n");
+      let lastGoodEnd = 0;
+      let scanned = 0;
+      for (const line of lines) {
+        scanned += line.length + 1;
         const trimmed = line.trim();
         if (!trimmed) continue;
         let parsed: unknown;
         try {
           parsed = JSON.parse(trimmed);
         } catch {
-          // A torn final line from a crash mid-write is recovered by ignoring it.
+          // Torn tail from a crash mid-write: truncate the file back to the
+          // last complete record so the next append cannot follow garbage.
           continue;
         }
         const seq = (parsed as { seq?: unknown }).seq;
         if (typeof seq === "number" && seq > this.lastSeq) this.lastSeq = seq;
+        lastGoodEnd = scanned;
+      }
+      if (raw.length > lastGoodEnd) {
+        const handle = await fsp.open(this.file, "r+");
+        try {
+          await handle.truncate(lastGoodEnd);
+        } finally {
+          await handle.close();
+        }
       }
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
@@ -170,17 +184,27 @@ export class EventLog {
         throw new EventPayloadError(`${type} missing payload keys: ${missing.join(", ")}`);
       }
     }
-    const event: Event = EventEnvelopeSchema.parse({
+    const base = {
       schema_version: EVENT_SCHEMA_VERSION,
-      seq: this.lastSeq + 1,
       ts: (opts.ts ?? new Date()).toISOString(),
       run_id: this.runId,
       type,
       payload,
+    };
+    // Seq is allocated inside the write queue so concurrent appends can never
+    // observe the same counter (seq allocation was previously outside).
+    const run = this.queue.then(async () => {
+      const event = EventEnvelopeSchema.parse({ ...base, seq: this.lastSeq + 1 });
+      await this.writeLine(event);
+      return event;
     });
-    this.queue = this.queue.then(() => this.writeLine(event));
-    await this.queue;
-    return event;
+    // Keep the chain alive on failure so one bad append cannot swallow the rest;
+    // the error still propagates to this caller.
+    this.queue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return await run;
   }
 
   private async writeLine(event: Event): Promise<void> {

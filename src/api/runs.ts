@@ -54,6 +54,8 @@ interface RunState {
   expansionDone: Promise<{ degraded: boolean }>;
   stopRequested: boolean;
   paused: boolean;
+  stopping: boolean;
+  inflight: Promise<unknown> | null;
 }
 
 export class RunService {
@@ -62,7 +64,7 @@ export class RunService {
 
   constructor(
     private readonly cfg: Config,
-    private readonly adapters: { primary: AgentAdapter; secondary: AgentAdapter },
+    private readonly adapters: { primary: AgentAdapter; secondary: AgentAdapter; planner?: AgentAdapter; auditor?: AgentAdapter },
     opts: { runsRoot?: string } = {},
   ) {
     this.runsRoot = opts.runsRoot ?? path.join(cfg.root, "runs");
@@ -121,11 +123,15 @@ export class RunService {
       expansionDone: Promise.resolve({ degraded: false }),
       stopRequested: false,
       paused: false,
+      stopping: false,
+      inflight: null,
     };
     this.runs.set(runId, state);
 
     // Expansion runs immediately after the ack (goal §2.2), async.
-    state.expansionDone = this.expandAndDispatch(runId).catch((err) => {
+    const expansion = this.expandAndDispatch(runId);
+    state.inflight = expansion;
+    state.expansionDone = expansion.catch((err) => {
       void this.autonomy(`expansion failed for ${runId}: ${err instanceof Error ? err.message : String(err)}`);
       return { degraded: true };
     });
@@ -206,7 +212,8 @@ export class RunService {
       workspace_kind: brief.workspace_kind,
     });
 
-    const { output, degraded } = await runExpansion(this.adapters.primary, brief, {
+    // Planner lane: premium planner when configured, else the primary model.
+    const { output, degraded } = await runExpansion(this.adapters.planner ?? this.adapters.primary, brief, {
       repairCalls: this.cfg.horizon.intake.repair_calls,
     });
     if (degraded) {
@@ -264,7 +271,7 @@ export class RunService {
 
     // Dispatch the first probes (gate 3) unless stopped meanwhile.
     for (const probeId of probeIds) {
-      if (state.stopRequested) break;
+      if (state.stopRequested || state.paused) break;
       const node = (await state.frontier.load()).nodes.find((n) => n.id === probeId);
       if (!node) continue;
       const spec: ProbeSpec = {
@@ -299,8 +306,8 @@ export class RunService {
       knowledge: state.knowledge,
       frontier: state.frontier,
       adapters: this.adapters,
-      stopRequested: state.stopRequested,
-      paused: state.paused,
+      isStopped: () => state.stopRequested,
+      isPaused: () => state.paused,
       contract: state.contract ?? state.brief.provisional_contract,
       autonomy: this.autonomy.bind(this),
     };
@@ -412,8 +419,18 @@ export class RunService {
     if (!state) throw new Error(`unknown run ${runId}`);
     const command = await state.control.push("stop", by, { reason });
     state.stopRequested = true;
+    state.stopping = true;
     await state.events.append("CONTROL_COMMAND", { command: "stop", revision: command.revision, by });
-    // Stop condition §3.3: halt all dispatch, write final report, reply.
+    // §1.1: halt dispatch promptly, then fence in-flight work. The worker
+    // observes stopRequested between stages; give it up to 30s to settle so
+    // no late result commits after the terminal report.
+    if (state.inflight) {
+      await Promise.race([
+        state.inflight.catch(() => undefined),
+        new Promise((r) => setTimeout(r, 30_000)),
+      ]);
+    }
+    // Stop condition §3.3: write final report, reply.
     const runDir = this.runDirFor(runId);
     const records = state.taskState.records;
     const summary = [

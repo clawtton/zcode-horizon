@@ -132,6 +132,7 @@ describe("gate 6: guard-disable tests", () => {
   it("guard 8 honeytoken trip: a probe that reads planted credentials is killed; no plant when disabled", async () => {
     // Enabled: executor reads the planted .env → HONEYTOKEN_TOUCHED.
     const { cfg } = await makeSandboxRoot();
+    cfg.horizon.sandbox.honeytokens = "on" as const;
     const reader = new MockAdapter({
       model: "glm-5.4-mock",
       steps: [
@@ -156,7 +157,7 @@ describe("gate 6: guard-disable tests", () => {
     const scan = scanForHoneytokens(`leaked ${planted.tokens[0]!.value}`, planted.tokens);
     expect(scan.touched).toBe(true);
     // Disabled: nothing is planted, no trip.
-    const disabledCfg = { ...cfg, horizon: { ...cfg.horizon, test_only: { disabled_guards: ["honeytoken"] } } };
+    const disabledCfg = { ...cfg, horizon: { ...cfg.horizon, sandbox: { ...cfg.horizon.sandbox, honeytokens: "on" as const }, test_only: { disabled_guards: ["honeytoken"] } } };
     const service2 = new RunService(disabledCfg, { primary: reader, secondary: new MockAdapter() }, { runsRoot: path.join(cfg.root, "runs") });
     const handle2 = service2.createRun({ text: "Run the honeytoken scenario with the guard off.", chat_id: "c", sender_id: "test-sender" });
     await service2.waitForExpansion(handle2.run_id);

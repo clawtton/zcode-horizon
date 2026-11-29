@@ -55,6 +55,7 @@
       "role_verified_context_chars": 60000,
       "role_history_chars": 100000,
       "auditor_output_chars": 24000,
+    "auditor_evidence_chars": 24000,
       "audit_report_compact_chars": 2500,
       "state_summary_chars": 1000,
       "action_guidance_chars": 1200
@@ -139,6 +140,7 @@
     "abandon.abandon_zero_yield_cycles": "goal \u00a73.3 (default 8)",
     "abandon.abandon_spend_fraction": "goal \u00a73.3 (default 0.4)",
     "mea.executor_budget_s": "paper \u00a73.1/App. A.1 via goal \u00a75 (1800s)",
+    "mea.prompt_pack.auditor_evidence_chars": "harness: budget for the read-only workspace capture in the auditor prompt (src/adjudicator/evidence-packet.ts); 24000 fits a focused diff plus a few new files",
     "mea.director_budget_s": "paper \u00a73.1/App. A.1 via goal \u00a75 (300s)",
     "mea.adjudicator_budget_s": "paper \u00a73.1/App. A.1 via goal \u00a75 (300s)",
     "mea.max_rounds_per_subgoal": "paper N_max via goal \u00a75; upstream types.py DEFAULT_MAX_ROUNDS=25",

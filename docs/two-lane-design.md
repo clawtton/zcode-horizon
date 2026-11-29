@@ -9,7 +9,7 @@ authority, permissions, or acceptance.
 
 | Lane | Provider | Roles | Can do | Can never do |
 |---|---|---|---|---|
-| **Premium** (config `models.premium`) | Any OpenAI-compatible or Anthropic-compatible API (OpenAI, Claude, Gemini-compat endpoint, gateway) — one config block: `api_style`, `base_url`, `model`, `api_key_env` / `api_key_file` | **Planner** (intake analysis: the run brief, contract, acceptance criteria, ambiguities) and **Auditor** (independent review of a probe's result) | Read the *text packet* the supervisor assembles (prompt, executor report, task state); return findings | Touch the filesystem, run commands, dispatch jobs, write acceptance state, change caps/permissions, see executor trajectories or raw host paths |
+| **Premium** (config `models.premium`) | Any OpenAI-compatible or Anthropic-compatible API (OpenAI, Claude, Gemini-compat endpoint, gateway) — one config block: `api_style`, `base_url`, `model`, `api_key_env` / `api_key_file` | **Planner** (intake analysis: the run brief, contract, acceptance criteria, ambiguities) and **Auditor** (independent review of a probe's result) | Read the *text packet* the supervisor assembles (prompt, executor report, task state, and a read-only capture of what the executor changed in the workspace); return findings | Touch the filesystem, run commands, dispatch jobs, write acceptance state, change caps/permissions, see executor trajectories or raw host paths |
 | **Execution** (config `models.mode=zcode-live`, `models.zcode_live`) | GLM on the coding plan, through the supported ZCode CLI (`zcode -p`, stream-json) | **Executor** probes (scout, implement, run allowed tests, assemble evidence); when no premium lane is on, also planner and adjudicator | Mutate only their scoped workspace attempt; run allowlisted tests; produce evidence artifacts | Accept their own work, touch the control plane or the premium credentials, egress beyond the envelope, escalate privileges |
 | **Supervisor** (deterministic code, no model) | — | Routing, claims, budgets, scheduler, verifier invocation, state writes | The ONLY writer of audited task state; validates plans/results, runs local verifiers, enforces caps | Delegate judgment to any model; both lanes are advisory inputs |
 
@@ -39,12 +39,17 @@ the effort *is* a setting. That tilts the planner role further toward premium.
   try, in English, in 19 s: **420 input and 1,520 output tokens** for the whole
   planning call (GLM‑5.4 at max effort took 55 s and 6,732 output tokens for the
   same job; with tools, 402 s).
-- **Adjudicator → OpenAI: reviews the report, not the workspace — for now.** The
-  premium lane is tool-less by design. A GLM adjudicator opens the workspace and
-  checks it; an OpenAI one sees only the contract, the executor's report and the
-  task state. Its verdict is a rigorous reading of the executor's say-so. Until
-  the supervisor puts the workspace evidence (diff, changed files) into the
-  packet, leave `auditor: false`.
+- **Adjudicator → OpenAI: works, against a capture.** The premium lane is
+  tool-less by design, so the supervisor now takes a read-only capture of the
+  workspace after the executor finishes — `git status`, the diff since the
+  state the executor started from, and the contents of new files, bounded by
+  `mea.prompt_pack.auditor_evidence_chars` — and puts it in the auditor's
+  prompt as **Workspace evidence** (`src/adjudicator/evidence-packet.ts`; the
+  capture is proven to write nothing). An OpenAI adjudicator verifies the
+  report against that capture; a GLM adjudicator still opens the workspace
+  itself and uses the capture as a starting point. What the capture cannot do:
+  run the code or the tests — if the executor's report claims "12 tests pass",
+  the adjudicator reads the claim and the diff, not a test run.
 - **Executor stays on GLM.** It is the role that acts, and the coding plan is
   reached only through the ZCode CLI.
 
@@ -80,7 +85,7 @@ on OpenAI's usage page. Two settings bound each call: `max_output_tokens`
      "api_key_file": "secrets/openai.key",
      "max_output_tokens": 32000,
      "timeout_s": 600,
-     "roles": { "planner": true, "auditor": false } } }
+     "roles": { "planner": true, "auditor": true } } }
    ```
 
 3. *Prove it before a run needs it:*

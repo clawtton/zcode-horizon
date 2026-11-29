@@ -61,6 +61,10 @@ const HorizonConfigFile = z.object({
       role_verified_context_chars: z.number(),
       role_history_chars: z.number(),
       auditor_output_chars: z.number(),
+      /** Budget for the read-only workspace capture put in the auditor's
+       * prompt (src/adjudicator/evidence-packet.ts). A tool-less adjudicator
+       * verifies the executor's report against it. */
+      auditor_evidence_chars: z.number().default(24000),
       audit_report_compact_chars: z.number(),
       state_summary_chars: z.number(),
       action_guidance_chars: z.number(),

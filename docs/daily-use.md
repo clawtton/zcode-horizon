@@ -1,0 +1,147 @@
+# Daily use: getting long-horizon work done from Rakazo
+
+How you use zcode-horizon day to day, what it can and cannot work on, and who
+can use it. Setup lives in [`rakazo-integration.md`](./rakazo-integration.md)
+and [`coding-plan-login.md`](./coding-plan-login.md); this page is about using
+it. Numbers below were measured live on 2026-11-29 unless marked otherwise.
+
+## The picture in one paragraph
+
+You give a **one-sentence objective** to the **Long Zcoder** bot in Rakazo. The
+harness turns it into a plan and a contract (GPT‑6.2 Sol), then runs a loop:
+a GLM executor does a piece of work in a workspace, an adjudicator (GPT‑6.2 Sol)
+checks the result against the contract and the workspace evidence, and only a
+clean check lets a piece count as done. It keeps going until the objective is
+met, you stop it, or its budget runs out. You can ask for status at any time and
+get a few plain lines back.
+
+## Every day, in the Long Zcoder chat
+
+**Start.** Type the objective as one sentence. Nothing else is needed:
+
+> Build a Python script that deduplicates the CSV files in this workspace and add tests for it.
+
+You get a run id and a few status lines within seconds (planning takes about
+20 s; status answers at once, even while planning).
+
+**Check in.** Any time:
+
+> status r-mx1l2vwm-5nriy
+
+Four lines: the subgoal, the last verdict, the budget, and what happens next.
+
+**Steer.** Add a constraint without restarting:
+
+> amend r-… keep the existing column order and do not touch dates
+
+**Stop.** When you have what you need, or it is going the wrong way:
+
+> stop r-…
+
+This writes `runs/<run_id>/final-report.md` on the harness host, answered only
+from audited state. A run does not stop on its own just because it looks
+finished to you — check status and stop it.
+
+**Read the result.** In the chat (status lines, the bot's summary) and on the
+harness host, in `~/Documents/zcode-horizon/runs/<run_id>/`: `workspace/` is
+where the work is, `final-report.md` the summary, `state/events.jsonl` the full
+audit trail. Ask the bot for the paths; it cannot read the harness host itself.
+
+## What it can work on — and what it cannot (yet)
+
+- **By default every run works in a fresh, empty workspace** of its own (a new
+  git repository under `runs/<run_id>/workspace`). This is deliberate: the
+  executor runs with full tool access, so it is confined to a sandbox.
+- **It cannot yet change your real projects.** To let a run work on an existing
+  folder, that folder's parent has to be listed in `envelope.path_scopes`
+  (deployment override) and the objective has to name the folder's absolute
+  path. The run then edits that folder **in place**. Do not point it at
+  anything you would not let an autonomous agent edit: use a clone made for the
+  run. Ask for this to be set up; it is a decision about what the harness may
+  touch, not a default.
+- It cannot see your browser, your Rakazo files, or anything outside the
+  workspace and the paths above.
+
+## What makes a good objective
+
+| Good | Why |
+|---|---|
+| One sentence, one outcome, checkable | The planner writes acceptance checks from it |
+| "…and add tests that prove it" | Gives the adjudicator something to verify |
+| Names the files/format involved ("a Python script", "a CSV report") | The contract carries them verbatim and never relaxes them |
+
+| Avoid | What happens |
+|---|---|
+| Vague ("improve my business") | It plans around the largest ambiguities, which may not be yours |
+| Several unrelated goals in one sentence | One run, one contract: split them into separate runs |
+| Anything needing your accounts, browser or paid services | It has no access; say so up front and it will list it as a question |
+
+## How long it takes, and what it costs
+
+| Step | Measured |
+|---|---|
+| Ack (run id) | under 10 s |
+| Planning (GPT‑6.2 Sol, xhigh) | 19 s — 420 input / 1,520 output tokens |
+| One executor probe (GLM‑5.4, max effort) | 1.5 – 9 min, 26 – 111 credits at peak rate (half off-peak) |
+| One adjudication (GPT‑6.2 Sol) | not yet measured live |
+
+- A run stops spending at **5,000 peak-equivalent credits** (`budget_cap_pec`)
+  unless you raise it. OpenAI calls are separate and not in that cap.
+- The GLM plan has a **5-hour allowance**; when it runs out, the run parks and
+  resumes by itself when it resets. Status says when.
+- Calls are **half price outside Mon–Fri 14:00–18:00 Singapore time**; long
+  deferrable work is scheduled into those hours automatically.
+
+## Who can use it: Long Zcoder, or any chat?
+
+The harness has one door: a signed HTTP API on the harness host. The only key
+that opens it lives on the **Long Zcoder** bot's computer. That gives three
+ways for other chats to benefit:
+
+**1. You, in the Long Zcoder chat.** Works today.
+
+**2. Any other bot, by handing work to Long Zcoder.** Rakazo bots can message
+each other. In any bot's chat you can say:
+
+> Ask Long Zcoder to start a harness run with this objective: "<objective>". Then tell me the run id it reports.
+
+Nothing to install. The run and its status live in the Long Zcoder chat; the
+other bot only relays the run id. (This relies on Rakazo's bot-to-bot
+messaging; if the reply does not come back, say so and it will be wired up.)
+
+**3. Another bot with its own bridge.** For a bot that should start and watch
+runs directly, three things are needed, and none of them is a default:
+
+1. the bridge script and a copy of the signing key on **that bot's computer**
+   (the script is public; the key is copied by hand and never travels over the
+   network);
+2. that bot's sender id in `allowed_senders` (deployment override);
+3. its instructions, the same as Long Zcoder's with its own sender id.
+
+Ask for this and it will be set up for the bot you name. A separate bot is
+worth it when two people or automations should run work independently.
+
+## When something is wrong
+
+| What you see | What it means | What to do |
+|---|---|---|
+| Status: "plan quota exhausted … resets at …" | The GLM 5-hour allowance is used up | Wait; it resumes by itself |
+| Status: "the planner is still expanding the objective" | Planning is running | Usually under a minute |
+| Bot: "the bridge needs re-provisioning" | The bot's computer was rebuilt and lost the key | Ask for it to be re-provisioned (one command on the harness host) |
+| Status: probes parked, nothing moving | Budget cap reached, or parked on a quota that has no reset time | Check the Budget line; raise the cap or stop the run |
+| Verdicts keep coming back INCONCLUSIVE | The adjudicator could not confirm the evidence | Read the audit in `runs/<id>/state/reports/<probe>.audit.json`; narrow the objective |
+
+## Before you rely on it
+
+Ask for `horizon preflight` on the harness host: it makes one small call per
+role (OpenAI planner, OpenAI adjudicator, GLM executor, GLM adjudicator) and
+says exactly which lane is healthy. It runs at every service start.
+
+## Known limits, stated plainly
+
+- The adjudicator's verdict was reliable in one of three live audits before the
+  latest fixes; those fixes are being confirmed in a live re-run.
+- A headless GLM session always runs at maximum effort: capable, slow, and
+  dearer than the plan's base rate suggests.
+- The workspace-evidence capture is bounded (24,000 characters): very large
+  changes are summarised by their diff, not shown whole.

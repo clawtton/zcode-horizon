@@ -184,6 +184,9 @@ describe("the Manage step over a run", () => {
     expect(directorPrompts[0]).toMatch(/round p-1 \(exploration\)/);
     expect(directorPrompts[0]).toContain("## Harness feedback\n(Not an audit — only for protocol or completion correction.)\n(none)");
     expect(directorPrompts[0]).toContain("This is director round 1 of at most 20");
+    // Found live: the director once routed "have the supervisor run pytest" — a step that does not exist.
+    expect(directorPrompts[0]).toContain("There is no supervisor that runs commands for you");
+    expect(directorPrompts[0]).toContain("--junitxml=verification.xml");
     // Every director answer is kept on disk.
     expect(fs.readFileSync(path.join(runDir, "state/reports/director.round-1.md"), "utf8")).toContain("Next: cli");
   }, 30000);

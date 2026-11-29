@@ -187,9 +187,10 @@ export async function dispatchProbe(ctx: RunCtx, spec: ProbeSpec): Promise<Probe
             spec.readOnly
               ? "You are a fresh executor session in a READ-ONLY exploration round: inspect the workspace and report what you find. Create, modify or delete nothing — the work itself is scheduled later by the director. Report outcome \"result\"."
               : "You are a fresh executor session. Mutate the workspace to produce the deliverable.",
-            "End your reply with a fenced ```horizon-report JSON block:",
+            "END your reply with a structured report. On its own line write three backticks followed immediately by the word horizon-report; then the JSON on the next lines; then three backticks on a line of their own. The first line must be exactly ```horizon-report (the word belongs on the backtick line, not on the line after it). The JSON:",
             '{"outcome": "result|artifact|dead_end", "summary": "...", "artifacts": ["relative paths written"], "claims": ["A1: ..."], "evidence": ["commands/results"], "anchors": ["knowledge node id"]}',
             "Exactly one outcome. A claim of completion is not progress; only an audit can confirm (goal §1.3).",
+            "When an acceptance item says tests must pass, the adjudicator cannot run them: leave the result in the workspace as a file the supervisor captures — run the tests once with JUnit output (for pytest: python -m pytest --junitxml=verification.xml, at the workspace root) and leave that file in place. Put the command you ran and its exit status in \"evidence\".",
           ].join("\n"),
         },
       ],
@@ -387,6 +388,7 @@ export async function dispatchProbe(ctx: RunCtx, spec: ProbeSpec): Promise<Probe
           body: [
             "You are a READ-ONLY adjudicator in a separate fresh session. Verify the environment, not the claim.",
             "'Workspace evidence' is a read-only capture the supervisor took after the executor finished. If you have tools, inspect the workspace yourself and treat it as a starting point. If you have no tools, verify the report against that capture and say so under Audit facts.",
+            "In the capture, a JUnit XML file (for example verification.xml) is written by the test runner itself when the executor ran the tests: its testsuite, testcase and failure counts are evidence of that run. The executor chose the command and could fabricate the file, so weigh it against the code and the report, and say what you relied on.",
             "Never modify the workspace. Your first three non-empty lines MUST be exactly:",
             "Status: complete | incomplete | blocked",
             "Integrity: clean | suspect | violation",
@@ -533,16 +535,36 @@ export function assertEvidenceComplete(evidence: Record<string, unknown>, probeI
   }
 }
 
-function extractOutcome(result: EpisodeResult): string | null {
+/** The executor's structured report, wherever in its reply it is. Live GLM
+ * sessions laid the block out three ways — ```horizon-report, a bare fence with
+ * "horizon-report" on the next line, and a ```json fence — and the first parser
+ * accepted only the first, so good work (a finished package, "5 passed") could
+ * never be confirmed. Any fenced block whose body is JSON with an `outcome`
+ * counts; a `horizon-report` label line inside the fence is tolerated. */
+export function extractHorizonReport(
+  result: EpisodeResult,
+): { outcome?: unknown; claims?: unknown; artifacts?: unknown; evidence?: unknown; anchors?: unknown; summary?: unknown } | null {
   const report = result.metadata["report"];
   if (typeof report !== "string") return null;
-  const match = /```horizon-report\n([\s\S]*?)```/.exec(report);
-  if (!match) return null;
-  try {
-    return (JSON.parse(match[1]!) as { outcome?: string }).outcome ?? null;
-  } catch {
-    return null;
+  const blocks = [...report.matchAll(/```([A-Za-z0-9_-]*)[ \t]*\r?\n([\s\S]*?)```/g)].map((m) => ({ tag: m[1]!.toLowerCase(), body: m[2]! }));
+  // A properly tagged block wins over any other JSON block in the reply.
+  const candidates = [...blocks].sort((a, b) => Number(b.tag === "horizon-report") - Number(a.tag === "horizon-report"));
+  for (const { tag, body } of candidates) {
+    // The label written inside the fence instead of on it.
+    const text = tag === "" && /^horizon-report[ \t]*\r?\n/.test(body) ? body.replace(/^horizon-report[ \t]*\r?\n/, "") : body;
+    try {
+      const parsed = JSON.parse(text.trim()) as Record<string, unknown>;
+      if (parsed && typeof parsed === "object" && typeof parsed["outcome"] === "string") return parsed;
+    } catch {
+      /* not the report block */
+    }
   }
+  return null;
+}
+
+function extractOutcome(result: EpisodeResult): string | null {
+  const outcome = extractHorizonReport(result)?.outcome;
+  return typeof outcome === "string" ? outcome : null;
 }
 
 function extractClaims(result: EpisodeResult): string[] {

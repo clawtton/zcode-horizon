@@ -277,7 +277,7 @@ describe("the stream names the model that ran; a substitution is never a success
     expect(result.metadata["model"]).toBe("GLM-5.3");
   }, 30000);
 
-  it.skipIf(process.platform === "win32")("a read-only session cannot have git write the workspace behind its back", async () => {
+  it.skipIf(process.platform === "win32")("no session has git write the workspace behind its back", async () => {
     // `git status` refreshes .git/index unless git is told not to take optional locks; the
     // read-only guard then reports the audit as a mutation (seen live).
     const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "zcode-gitlocks-"));
@@ -291,7 +291,7 @@ describe("the stream names the model that ran; a substitution is never a success
     expect(fs.readFileSync(seen, "utf8")).toBe("GIT_OPTIONAL_LOCKS=0\n");
     fs.rmSync(seen);
     await run("yolo");
-    expect(fs.readFileSync(seen, "utf8")).toBe(""); // not set: an executor's git behaves normally
+    expect(fs.readFileSync(seen, "utf8")).toBe("GIT_OPTIONAL_LOCKS=0\n"); // an executor's git never writes behind a contract's back either
   }, 30000);
 
   it("the stream's model is read from session.updated; a stream that never names one reports null", () => {

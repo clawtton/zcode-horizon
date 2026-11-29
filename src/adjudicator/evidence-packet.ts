@@ -41,7 +41,15 @@ const SKIP_DIRS = new Set([".git", "node_modules", ".venv", "venv", "__pycache__
 const MAX_OUTPUT_BYTES = 4_000_000;
 
 async function git(workspace: string, args: string[]): Promise<string> {
-  const { stdout } = await execFileAsync("git", ["-c", "core.quotepath=false", ...args], {
+  // safe.directory: git refuses a repository owned by another uid ("dubious
+  // ownership"). A service running as root over the user's checkout hits this on
+  // every user-owned workspace, and the capture then fell back to a bare listing —
+  // which an OpenAI adjudicator rightly refused to treat as evidence (found live,
+  // 2026-11-29). Trust exactly this directory; nothing else.
+  const { stdout } = await execFileAsync(
+    "git",
+    ["-c", `safe.directory=${path.resolve(workspace)}`, "-c", "core.quotepath=false", ...args],
+    {
     cwd: workspace,
     timeout: 20_000,
     maxBuffer: MAX_OUTPUT_BYTES,

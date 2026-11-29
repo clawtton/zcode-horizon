@@ -142,3 +142,24 @@ describe("the auditor's prompt", () => {
     expect(evidence.files).toBeGreaterThanOrEqual(1);
   }, 30000);
 });
+
+describe("ownership", () => {
+  it("trusts exactly its own workspace, whatever uid owns it (git's 'dubious ownership' refusal)", async () => {
+    // A service running as root over the user's checkout is refused by git unless the
+    // directory is named safe. Unprivileged tests cannot create a foreign-owned repo,
+    // so prove the flag is sent: a system gitconfig that forbids the directory is overridden.
+    const ws = await workedInRepo();
+    const home = await fsp.mkdtemp(path.join(os.tmpdir(), "evidence-home-"));
+    await fsp.writeFile(path.join(home, ".gitconfig"), "[safe]\n\tdubiousOwnershipCheck = explicit\n");
+    const previousHome = process.env["HOME"];
+    process.env["HOME"] = home;
+    try {
+      const packet = await captureWorkspaceEvidence({ workspace: ws, maxChars: 24000 });
+      expect(packet.source).toBe("git"); // would have been "listing" had git refused
+      expect(packet.files).toBe(4);
+    } finally {
+      if (previousHome === undefined) delete process.env["HOME"];
+      else process.env["HOME"] = previousHome;
+    }
+  });
+});

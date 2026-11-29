@@ -69,7 +69,7 @@ mkdir -p secrets && node -e "
 #   "allowed_senders": ["long-zcoder-bot", "josh"]
 
 # verify the install (offline, zero model spend — everything runs on the mock adapter)
-npm run typecheck && npm test                                    # 209 tests + 10 playwright e2e*
+npm run typecheck && npm test                                    # 210 tests + 10 playwright e2e*
 npx tsx src/orchestrator/cli.ts dry-run                          # gate 4: 22 sections
 npx tsx src/orchestrator/cli.ts simulate --hours 10 --start "Mon 10:00 Asia/Singapore"
 npx playwright test                                              # *e2e suite
@@ -248,6 +248,7 @@ Short form:
    in a container and attach it to the bot's network:
    ```bash
    docker run -d --name zcode-horizon --restart unless-stopped \
+     --user "$(id -u):$(id -g)" \    # as root, run files come out root-owned on the host
      -v "$PWD":/app -w /app -p 8790:8790 node:22 \
      sh -c "npx tsx src/orchestrator/cli.ts serve --port 8790 --host 0.0.0.0"
    BOT_NET=$(docker inspect <bot-computer-container> --format '{{range $k,$_ := .NetworkSettings.Networks}}{{$k}}{{end}}')

@@ -63,8 +63,11 @@ mkdir -p secrets
 node -e "const fs=require('fs');const {randomBytes}=require('crypto');
   fs.writeFileSync('secrets/hmac.key', randomBytes(32).toString('hex'), {mode:0o600});"
 
-# 2. run the harness as a container (bind-mount keeps runs/ on the host)
+# 2. run the harness as a container (bind-mount keeps runs/ on the host).
+#    --user: as root, everything the service writes under the bind mount comes out
+#    root-owned on the host, and git refuses the user's own repositories.
 docker run -d --name zcode-horizon --restart unless-stopped \
+  --user "$(id -u):$(id -g)" \
   -v "$PWD":/app -w /app -p 8790:8790 node:22 \
   sh -c "npx tsx src/orchestrator/cli.ts serve --port 8790 --host 0.0.0.0"
 

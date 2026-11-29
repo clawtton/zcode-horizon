@@ -205,6 +205,34 @@ timed wake itself has not been observed live yet. The boot probe treats the
 ceiling the same way: the service starts, and episodes park. The allowance is
 shared with everything else on the plan, including the ZCode desktop session.
 
+## Run the service as your user
+
+The container is bind-mounted over the checkout. Run as root, every file the
+service writes — run directories, the ledger, the login store — comes out
+root-owned on the host (you cannot edit or delete your own run results), and
+git refuses any repository of yours it touches ("dubious ownership"). Run it as
+your uid (`--user "$(id -u):$(id -g)"`, as in the `docker run` line in
+[`rakazo-integration.md`](./rakazo-integration.md)).
+
+The Node 24 runtime and the CLI bundle live **only inside the container** (under
+`/opt`), so a recreated container needs them again. Done once on 2026-11-29:
+
+```bash
+docker cp zcode-horizon:/opt ./opt-backup                    # before removing the old container
+docker create --name zcode-horizon --user "$(id -u):$(id -g)" --restart no \
+  -p 8790:8790 -v "$PWD":/app -w /app node:22 \
+  sh -c "npx tsx src/orchestrator/cli.ts serve --port 8790 --host 0.0.0.0"
+docker cp ./opt-backup/. zcode-horizon:/opt/
+docker cp ./opt-backup/wrapper/zcode zcode-horizon:/usr/local/bin/zcode
+docker network connect "<bot-computer-network>" zcode-horizon --alias zcode-horizon
+docker start zcode-horizon && docker update --restart unless-stopped zcode-horizon
+# then, once running: docker exec -u 0 zcode-horizon sh -c 'mkdir -p /home/node; chown 1000:1000 /home/node; chmod -R a+rX /opt'
+```
+
+The boot probe proves the result: with an empty GLM allowance the two GLM probes
+still reach the provider (they return the plan's 429, not a startup failure),
+which means the CLI ran and authenticated as that user.
+
 ## Costs observed (GLM-5.4 executor, GLM-5.3 adjudicator, max effort)
 
 | Call | uncached / cached / output tokens | PEC (peak-equivalent) | time |
@@ -226,7 +254,8 @@ PEC are peak-equivalent; at off-peak hours half as many credits are deducted.
 | Catalog pin, per-role copies, stream model check, effort recorded | **verified live** |
 | Off-peak clock deferral of deferrable probes | implemented, tested offline; the 50% off-peak rate is the plan's published rule |
 | Plan ceiling (429/1308): park, hold the rest, wake and resume | **verified live**: ceiling classified with its reset, next probes held by the gate, status line; the timed wake and resume are tested end to end with a stand-in |
-| Auditor verdict header | **not reliable yet**: of three live audits one was clean, one was refused by the read-only guard (git refreshing `.git/index` — now prevented), one ended with an empty final message (now an error). Not yet re-run. |
+| Auditor verdict header (GLM adjudicator) | **not reliable yet**: of three live audits one was clean, one was refused by the read-only guard (git refreshing `.git/index` — now prevented), one ended with an empty final message (now an error). Not yet re-run. |
+| OpenAI adjudicator against the workspace capture | **verified on a real report**: replaying one of those audits through GPT‑6.2 Sol with the capture gave a valid header in 19 s (4.4k input / 1.6k output tokens) and a verdict grounded in the evidence — it confirmed the new file's bytes from the capture and failed the probe on the executor's own disclosure that `git status` had rewritten `.git/index`. The first replay, before the capture was taught to trust a workspace owned by another uid, showed the adjudicator correctly refusing a bare listing as evidence. |
 | Ticketed off-peak lane from the harness | **not implemented** |
 
 ## Hygiene
@@ -235,5 +264,6 @@ PEC are peak-equivalent; at off-peak hours half as many credits are deducted.
   `state/role-*.json` and `autonomy/usage-ledger.jsonl` are gitignored.
 - The store is account-equivalent: anyone who can read it *and* the secret file
   can spend the plan's allowance. Keep both 0600 and owned by the harness user.
-- The harness container currently runs as root over the bind mount, so files it
-  writes (run dirs, the ledger, the store) are root-owned on the host.
+- The harness container runs as the user (see *Run the service as your user*).
+  A container started as root leaves root-owned files under the checkout; fix
+  ownership with `docker exec -u 0 zcode-horizon chown -R 1000:1000 /app/runs …`.

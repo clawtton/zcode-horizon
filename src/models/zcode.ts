@@ -138,10 +138,11 @@ export class ZCodeAdapter implements AgentAdapter {
     // Credentials never live on the command line or in the prompt. An API key
     // is read from the provider config the harness points the session at; a
     // coding-plan login is read from the shared store through the CLI's own envs.
-    // A read-only session (plan mode) must not have its git inspections write to
-    // the workspace: `git status` otherwise refreshes .git/index, which the
-    // auditor's read-only guard rightly reports as a mutation (seen live).
-    if (this.opts.mode === "plan") childEnv.GIT_OPTIONAL_LOCKS = "0";
+    // No session has its git inspections write to the workspace: `git status`
+    // otherwise refreshes .git/index — the auditor's read-only guard rightly
+    // reports that as a mutation, and an OpenAI adjudicator failed an executor
+    // that disclosed it (both seen live). git add/commit still work.
+    childEnv.GIT_OPTIONAL_LOCKS = "0";
     if (this.opts.providerConfigFile) childEnv.ZCODE_PERSONAL_PROVIDER_CONFIG_FILE = this.opts.providerConfigFile;
     if (this.opts.credentialsFile) childEnv.ZCODE_CREDENTIALS_FILE = this.opts.credentialsFile;
     if (this.opts.credentialSecretFile) childEnv.ZCODE_CREDENTIAL_SECRET_FILE = this.opts.credentialSecretFile;

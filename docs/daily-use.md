@@ -125,6 +125,12 @@ output tokens on OpenAI.
   one executor episode and one adjudication.
 - Credits are "peak-equivalent"; calls are half price off peak, so the small run
   above cost about 136 credits of the plan's allowance.
+- The `Budget:` line of a status opens with a projection word — AMPLE, TIGHT,
+  CRITICAL or EXHAUSTED — for whether spending could go on at the rate of the
+  last ten minutes until the allowance resets at midnight Singapore time.
+  `TIGHT` next to `271/5000 PEC` is that projection (it is frozen there on a
+  finished run), not a nearly-empty cap; the figures after the dash are the
+  facts — credits spent of the cap.
 - The GLM plan has a **5-hour allowance**; when it runs out, the run parks and
   resumes by itself when it resets. Status says when.
 - Calls are **half price outside Mon–Fri 14:00–18:00 Singapore time**; long

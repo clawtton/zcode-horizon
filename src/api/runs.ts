@@ -35,6 +35,7 @@ import { guardEnabled } from "../config.ts";
 import { nextWindowBoundary, peakStatusNow, sgtParts } from "../budget/window.ts";
 import { BudgetGovernor } from "../budget/governor.ts";
 import { OffpeakScheduler, type ProbeClass } from "../budget/offpeak-scheduler.ts";
+import { readRunEnd, stoppedStatusLine } from "./status.ts";
 import { readLedgerEntries } from "../budget/ledger-file.ts";
 
 
@@ -90,8 +91,10 @@ interface RunState {
   waitingFor: { kind: "ask" | "blocked"; text: string } | null;
   /** Off-peak deferrals cancelled by a stop, for the final report. */
   deferredCancelled: number;
-  /** Why the run ended, once it has. */
+  /** Why the run ended, once it has, and who ended it (the director, or the
+   * sender of a stop). */
   endReason: string | null;
+  endBy: string | null;
 }
 
 export interface RunServiceOptions {
@@ -203,6 +206,7 @@ export class RunService {
       waitingFor: null,
       deferredCancelled: 0,
       endReason: null,
+      endBy: null,
     };
     this.runs.set(runId, state);
     if (!this.opts.governor && this.opts.governorForRun) {
@@ -653,6 +657,7 @@ export class RunService {
       `- Answered from audited task state only (goal §3.3).`,
     ].join("\n") + "\n";
     state.endReason = reason;
+    state.endBy = by;
     await writeAtomic(path.join(state.runDir, "final-report.md"), summary);
     await this.writeHandoff(runId);
     if (receipt) await state.events.append("CONTROL_RECEIPT", { command: receipt.command, revision: receipt.revision, status: "applied" });
@@ -718,6 +723,9 @@ export class RunService {
       escalations: [] as string[],
       offpeak_queue_depth: state.scheduler?.queueDepth() ?? 0,
       stop_requested: state.stopRequested,
+      // The end of a run, for a status read after a restart.
+      ...(state.endReason ? { end_reason: state.endReason, end_by: state.endBy } : {}),
+      required_acceptance: state.contract ? state.contract.acceptance.filter((a) => a.blocking).length : null,
       task_state: {
         total: records.length,
         completed,
@@ -735,7 +743,9 @@ export class RunService {
         `- Current subgoal: ${handoff.current_subgoal}`,
         `- Last adjudicated: ${handoff.last_adjudicated}`,
         `- Budget: ${handoff.budget.state} (${handoff.budget.peak_or_offpeak.label})${budgetSuffix(handoff.budget)}; next window: ${boundary.label} at ${boundary.at_sgt} Asia/Singapore`,
-        `- What's next: ${records.some((r) => r.status === "pending") ? "dispatch probes against pending records" : "await successor policy"}`,
+        `- What's next: ${
+          state.stopRequested ? `nothing — the run is stopped (${state.endReason})` : records.some((r) => r.status === "pending") ? "dispatch probes against pending records" : "await successor policy"
+        }`,
         `- Open escalations: ${handoff.escalations.length}`,
       ].join("\n") + "\n",
     );
@@ -746,20 +756,28 @@ export class RunService {
   async status(runId: string): Promise<string[]> {
     const state = this.runs.get(runId);
     if (!state) {
-      // Cold read from disk.
+      // Cold read from disk (a restart, or a run this process never held).
+      const runDir = this.runDirFor(runId);
       try {
-        const handoff = JSON.parse(await fsp.readFile(this.runDirFor(runId) + "/state/handoff.json", "utf8")) as {
+        const handoff = JSON.parse(await fsp.readFile(runDir + "/state/handoff.json", "utf8")) as {
           current_subgoal: string;
           last_adjudicated: string;
           budget: { state: string; peak_or_offpeak: { label: string }; pec_spent?: number; pec_cap?: number };
           next_window: { label: string; at_sgt: string };
+          task_state?: { pending?: number };
         };
-        return [
+        const now = new Date();
+        const boundary = nextWindowBoundary(now, this.cfg.rateCalendar);
+        const lines = [
           `Subgoal: ${handoff.current_subgoal}`,
           `Last adjudicated: ${handoff.last_adjudicated}`,
-          `Budget: ${handoff.budget.state} (${handoff.budget.peak_or_offpeak.label})${budgetSuffix(handoff.budget)}`,
-          `Next window: ${handoff.next_window.label} at ${handoff.next_window.at_sgt} Asia/Singapore`,
+          // The window and the rate are read for now, not as they were when the handoff was written.
+          `Budget: ${handoff.budget.state} (${peakStatusNow(now, this.cfg.rateCalendar).label})${budgetSuffix(handoff.budget)}; ${boundary.label} at ${boundary.at_sgt} Asia/Singapore`,
         ];
+        // A run that ended before a restart says why it ended, the same as one still in memory.
+        const end = await readRunEnd(runDir, handoff);
+        lines.push(end ? stoppedStatusLine(end, handoff.task_state?.pending ?? 0) : `Next window: ${handoff.next_window.label} at ${handoff.next_window.at_sgt} Asia/Singapore`);
+        return lines;
       } catch {
         return [`Unknown run ${runId}`];
       }
@@ -794,11 +812,16 @@ export class RunService {
     // so, and when they come back by themselves.
     const parkedForBudget = (await state.frontier.load()).nodes.filter((n) => n.status === "parked" && n.dead_reason?.startsWith(PARKED_FOR_BUDGET)).length;
     const resetAt = budget.quota_resets_at ? Date.parse(budget.quota_resets_at) : Number.NaN;
-    if (state.stopRequested && state.endReason?.startsWith("objective met")) {
-      const required = (state.contract?.acceptance ?? []).filter((a) => a.blocking).length;
-      lines.push(`Objective met — all ${required} required acceptance item(s) are completed by a clean audit. The run is stopped; its report is final-report.md.`);
-    } else if (state.stopRequested) {
-      lines.push(`Run is stopped. ${pending} pending record(s) cancelled with it.`);
+    if (state.stopRequested) {
+      // A stop fences off the round in flight first (up to 30s); only then is the reason on record.
+      lines.push(
+        state.endReason
+          ? stoppedStatusLine(
+              { reason: state.endReason, by: state.endBy, requiredAcceptance: state.contract ? state.contract.acceptance.filter((a) => a.blocking).length : null },
+              pending,
+            )
+          : "Stopping — the round in flight is fenced off; the final report follows within 30s.",
+      );
     } else if (state.waitingFor) {
       lines.push(`Waiting for you — the director ${state.waitingFor.kind === "ask" ? "asks" : "is blocked"}: ${state.waitingFor.text.slice(0, 280)}`);
       lines.push(`To answer: amend ${runId} <your answer>`);

@@ -17,7 +17,7 @@ status reply any time, and a `final-report.md` answered only from audited eviden
   a vendored upstream subset serves as a byte-equal differential-test oracle
   (see [`NOTICE`](./NOTICE) and [`vendor/lh-harness/UPSTREAM.md`](./vendor/lh-harness/UPSTREAM.md)).
 - All gates except live mode run **offline on a mock adapter** — zero model spend.
-- Status: 227 unit/integration tests + 10 Playwright e2e, typecheck strict, all green.
+- Status: 229 unit/integration tests + 10 Playwright e2e, typecheck strict, all green.
 
 ---
 
@@ -113,7 +113,7 @@ Key invariants (each has a test):
 | Rakazo bridge | `rakazo-bot/` | Python stdlib client + TS client, approval policy, bot routine docs |
 | Learning | `src/learning/` | sim-store, dreamer compaction (audit reports only), playbooks (3 SUPPORTED promote / 2 REFUTED demote) |
 | Vendored oracle | `vendor/lh-harness/` | upstream subset @ `6340303`, byte-verified; `tests/parity/` asserts TS ≡ Python JSON |
-| Tests | `tests/` | 227 vitest + 10 Playwright e2e + parity + 12 guard mutation tests |
+| Tests | `tests/` | 229 vitest + 10 Playwright e2e + parity + 12 guard mutation tests |
 
 ## Configuration
 
@@ -163,7 +163,7 @@ the systemd credential store — **never in the repo**.
 Reproduce any time, offline:
 
 ```bash
-npm run typecheck && npm test        # gates 1–2 (227 tests, 0 skipped)
+npm run typecheck && npm test        # gates 1–2 (229 tests, 0 skipped)
 npx tsx src/orchestrator/cli.ts dry-run                                # gate 4: 23 sections
 npx tsx src/orchestrator/cli.ts simulate --hours 10 --start "Mon 10:00 Asia/Singapore"
 npx tsx src/orchestrator/cli.ts simulate --hours 168 --fast            # gate 5b: weekly pacing + calendar drift

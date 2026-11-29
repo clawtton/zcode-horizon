@@ -331,7 +331,7 @@ describe("the intake expansion phase", () => {
     expect(types).toContain("RUN_STOPPED");
     expect(types).not.toContain("RUN_STARTED"); // …and the run never started after its own stop
     for (const never of ["CLAIM", "DISPATCH", "EXECUTOR_REPORT"]) expect(types).not.toContain(never);
-    expect((await service.status(handle.run_id)).at(-1)).toMatch(/^Run is stopped\./);
+    expect((await service.status(handle.run_id)).at(-1)).toMatch(/^Run is stopped at your request\. \d+ pending record\(s\) cancelled with it; the report is final-report\.md\.$/);
   }, 30000);
 
   it("once the planner is done, status describes the run even while the first probe is still executing", async () => {

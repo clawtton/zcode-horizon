@@ -171,6 +171,17 @@ describe("the Manage step over a run", () => {
     // A finished run says so — it is not "stopped with records cancelled".
     const final = await service.status(handle.run_id);
     expect(final.at(-1)).toBe("Objective met — all 2 required acceptance item(s) are completed by a clean audit. The run is stopped; its report is final-report.md.");
+    // …and the same after a restart, when the run is only read back from disk.
+    const handoffFile = path.join(runDir, "state/handoff.json");
+    const handoff = JSON.parse(fs.readFileSync(handoffFile, "utf8")) as Record<string, unknown>;
+    expect(handoff).toMatchObject({ stop_requested: true, end_by: "director", required_acceptance: 2 });
+    expect(String(handoff["end_reason"])).toMatch(/^objective met/);
+    const restarted = new RunService(cfg, { primary, secondary: new MockAdapter({ model: "glm-5.3-mock" }), planner }, { runsRoot: path.join(cfg.root, "runs") });
+    expect((await restarted.status(handle.run_id)).at(-1)).toBe(final.at(-1));
+    // A run that ended before the handoff carried its reason still has it, in the final report.
+    for (const key of ["end_reason", "end_by", "required_acceptance"]) delete handoff[key];
+    fs.writeFileSync(handoffFile, JSON.stringify(handoff));
+    expect((await restarted.status(handle.run_id)).at(-1)).toBe("Objective met — every required acceptance item is completed by a clean audit. The run is stopped; its report is final-report.md.");
 
     // The subtask sits on the frontier like any probe: under the subgoal, anchored.
     const frontier = JSON.parse(fs.readFileSync(path.join(runDir, "state/graph/frontier.json"), "utf8")) as { nodes: { id: string; anchor?: { knowledge_node_id: string }; meta?: Record<string, unknown> }[]; edges: { src: string; dst: string }[] };
@@ -267,6 +278,22 @@ describe("the Manage step over a run", () => {
     const abandoned = events.find((e) => e.type === "OBJECTIVE_ABANDONED")!;
     expect(String(abandoned.payload["reason"])).toBe("abandon criteria: 2 director-dispatched round(s) in a row without a supported result (contract allows 2)");
     expect(String(events.find((e) => e.type === "RUN_STOPPED")?.payload["reason"])).toMatch(/^abandon criteria: 2 director-dispatched/);
+    // Status says why the run ended — the reader should not have to open the report to learn it.
+    const last = (await service.status(handle.run_id)).at(-1);
+    expect(last).toBe("Run is stopped by the director — abandon criteria: 2 director-dispatched round(s) in a row without a supported result (contract allows 2). Its report is final-report.md.");
+    expect(last).not.toMatch(/\d+ pending record/);
+  }, 30000);
+
+  it("a run stopped by hand says so — live, and read back from disk after a restart", async () => {
+    const { cfg } = await makeSandboxRoot();
+    const adapters = () => ({ primary: new MockAdapter({ model: "glm-5.4-mock" }), secondary: new MockAdapter({ model: "glm-5.3-mock" }) });
+    const runsRoot = path.join(cfg.root, "runs");
+    const service = new RunService(cfg, adapters(), { runsRoot });
+    const handle = service.createOperatorRun({ text: TEXT, chat_id: "c", sender_id: "test-sender" });
+    await service.stop(handle.run_id, "test-sender");
+    const last = (await service.status(handle.run_id)).at(-1)!;
+    expect(last).toMatch(/^Run is stopped at your request\. \d+ pending record\(s\) cancelled with it; the report is final-report\.md\.$/);
+    expect((await new RunService(cfg, adapters(), { runsRoot }).status(handle.run_id)).at(-1)).toBe(last);
   }, 30000);
 
   it("an answer that breaks the protocol is corrected once and counted, and the round budget is a hard stop", async () => {
@@ -291,6 +318,9 @@ describe("the Manage step over a run", () => {
     const events2 = readEvents(path.join(cfg2.root, "runs", handle2.run_id));
     expect(events2.filter((e) => e.type === "DIRECTOR_DECISION")).toHaveLength(2);
     expect(String(events2.find((e) => e.type === "RUN_STOPPED")?.payload["reason"])).toBe("director round budget exhausted after 0 director-dispatched round(s); the objective is not met");
+    expect((await service2.status(handle2.run_id)).at(-1)).toBe(
+      "Run is stopped by the director — director round budget exhausted after 0 director-dispatched round(s); the objective is not met. Its report is final-report.md.",
+    );
   }, 30000);
 
   it("planner acceptance ids of any shape are renumbered, so an executor can claim them", async () => {

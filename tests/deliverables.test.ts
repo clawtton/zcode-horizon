@@ -251,6 +251,32 @@ describe("api status + amend modules (goal §2.5/§2.6)", () => {
     expect(rendered.within_budget).toBe(true);
   });
 
+  it("a stopped run's status says why it ended, from disk", async () => {
+    const runDir = await fsp.mkdtemp(path.join(os.tmpdir(), "status-"));
+    await fsp.mkdir(path.join(runDir, "state"));
+    await fsp.writeFile(
+      path.join(runDir, "state/handoff.json"),
+      JSON.stringify({
+        current_subgoal: "Ship it",
+        last_adjudicated: "p-4: SUPPORTED",
+        stop_requested: true,
+        end_reason: "objective met: every required acceptance item completed by a clean audit after 1 director-dispatched round(s)",
+        end_by: "director",
+        required_acceptance: 4,
+      }),
+    );
+    expect((await renderStatus(runDir, cfg.rateCalendar)).lines.at(-1)).toBe(
+      "Objective met — all 4 required acceptance item(s) are completed by a clean audit. The run is stopped; its report is final-report.md.",
+    );
+    // A run that ended before the handoff carried its reason: the final report has it.
+    await fsp.writeFile(path.join(runDir, "state/handoff.json"), JSON.stringify({ current_subgoal: "Ship it", last_adjudicated: "none yet" }));
+    await fsp.writeFile(path.join(runDir, "final-report.md"), "# Final report — r-test\n\n- Reason: explicit stop (by josh)\n");
+    expect((await renderStatus(runDir, cfg.rateCalendar)).lines.at(-1)).toBe("Run is stopped at your request. 0 pending record(s) cancelled with it; the report is final-report.md.");
+    // A live run (no final report) gets no such line.
+    await fsp.rm(path.join(runDir, "final-report.md"));
+    expect((await renderStatus(runDir, cfg.rateCalendar)).lines).toHaveLength(3);
+  });
+
   it("applies a human amendment: receipt, untrusted-marking, veto only when named", async () => {
     const runDir = await fsp.mkdtemp(path.join(os.tmpdir(), "amend-"));
     const events = new EventLog(runDir, "r-1");

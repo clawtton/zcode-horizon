@@ -69,7 +69,7 @@ mkdir -p secrets && node -e "
 #   "allowed_senders": ["long-zcoder-bot", "josh"]
 
 # verify the install (offline, zero model spend — everything runs on the mock adapter)
-npm run typecheck && npm test                                    # 227 tests + 10 playwright e2e*
+npm run typecheck && npm test                                    # 229 tests + 10 playwright e2e*
 npx tsx src/orchestrator/cli.ts dry-run                          # gate 4: 23 sections
 npx tsx src/orchestrator/cli.ts simulate --hours 10 --start "Mon 10:00 Asia/Singapore"
 npx playwright test                                              # *e2e suite

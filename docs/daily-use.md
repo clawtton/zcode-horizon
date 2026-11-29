@@ -23,8 +23,10 @@ time and get a few plain lines back.
 
 > Build a Python script that deduplicates the CSV files in this workspace and add tests for it.
 
-You get a run id and a few status lines within seconds (planning takes about
-20 s; status answers at once, even while planning).
+The bot answers with a run id and a few status lines. In the live runs that
+reply came 1.5–2 minutes after the message, most of it the bot's own turn; on
+the harness side the run starts within seconds and planning takes about 24 s.
+A status request is answered at once, even while planning.
 
 **Check in.** Any time:
 
@@ -37,10 +39,12 @@ Four lines: the subgoal, the last verdict, the budget, and what happens next.
 > amend r-… keep the existing column order and do not touch dates
 
 **It finishes by itself.** Once every required acceptance item is confirmed by
-a clean audit, the run stops and writes its final report. Status then ends with
-`Run is stopped.` and the report's first line says `Reason: objective met …`.
-It also stops on its own when it keeps failing (the contract's abandon
-criteria) or when its round budget is used up — the report says which.
+a clean audit, the run stops and writes its final report. Status then ends
+with `Objective met — all N required acceptance item(s) are completed by a
+clean audit. The run is stopped; its report is final-report.md.` It also stops
+on its own when it keeps failing (the contract's abandon criteria) or when its
+round budget is used up; status then says `Run is stopped by the director —
+<why>`. The same lines are given after a service restart.
 
 **When it asks you something.** If the director needs a decision only you can
 make, the run waits. Status shows:
@@ -96,17 +100,24 @@ audit trail. Ask the bot for the paths; it cannot read the harness host itself.
 ## How long it takes, and what it costs
 
 Measured on 2026‑11‑29 through the Long Zcoder bot (planner, director and
-adjudicator on GPT‑6.2 Sol at xhigh; executor on GLM‑5.4):
+adjudicator on GPT‑6.2 Sol at xhigh; executor on GLM‑5.4). Every row is the
+run that met its objective, `r-mx1q2bjp-398b4`:
 
 | Step | Measured |
 |---|---|
-| Ack (run id) | seconds on the harness side; the bot relays within about a minute |
+| The harness has your objective | 6 – 17 s after you post; the bot's first reply came 1.5 – 2 min after the message |
 | Planning | 24 s — 442 input / 1,915 output tokens |
-| One exploration probe (read-only) | 1.9 – 4.4 min, 61 – 101 GLM credits at peak rate |
+| One exploration probe (read-only) | 2.9 – 4.4 min, 61 – 101 GLM credits at peak rate |
 | One director decision | 24 s — 1,972 input / 1,962 output tokens |
-| One executor subtask | 1.9 min, 40 GLM credits (5.3 min, 96 in a harder round) |
-| One adjudication | 18 – 34 s, 2.4 – 5.4k input / 1.4 – 3k output tokens |
-| **A whole small run, objective met** | **15.4 min — 271 GLM credits at peak rate (136 off-peak), ~16k input + ~10.5k output tokens on OpenAI** |
+| One executor subtask | 1.9 min, 40 GLM credits |
+| One adjudication | 18 – 34 s, 2.4 – 5.4k input / 1.4 – 3.0k output tokens |
+| **The whole run, objective met** | **15.4 min — 271 GLM credits at peak rate (136 off-peak), 16.4k input + 12.5k output tokens on OpenAI** |
+
+The spread, from the run before it (same objective, harder rounds, no confirmed
+result): an exploration probe 1.6 – 4.8 min and 35 – 45 credits; an executor
+subtask 5.3 min / 96 credits and 7.2 min / 233 credits; an adjudication 13 –
+28 s. Over 24.3 minutes it spent 453.6 GLM credits and 18.7k input + 13.5k
+output tokens on OpenAI.
 
 - A run stops spending at **5,000 peak-equivalent credits** (`budget_cap_pec`)
   unless you raise it. OpenAI calls are separate and not in that cap.
@@ -133,8 +144,9 @@ each other. In any bot's chat you can say:
 > Ask Long Zcoder to start a harness run with this objective: "<objective>". Then tell me the run id it reports.
 
 Nothing to install. The run and its status live in the Long Zcoder chat; the
-other bot only relays the run id. (This relies on Rakazo's bot-to-bot
-messaging; if the reply does not come back, say so and it will be wired up.)
+other bot only relays the run id. **Not yet tested**: no second bot has handed
+work over live so far. If the run id does not come back, say so and the path
+will be wired up.
 
 **3. Another bot with its own bridge.** For a bot that should start and watch
 runs directly, three things are needed, and none of them is a default:
@@ -193,14 +205,19 @@ first (the container now has them).
   It is told to weigh that. Stronger verification means letting the harness run
   the contract's check commands itself; that is a decision to take deliberately.
 - **Exploration is expensive at max effort.** The three intake probes took
-  8.7 of the 15.4 minutes and 231 of the 271 GLM credits of the successful run.
+  11.0 of the 15.4 minutes and 231 of the 271 GLM credits of the successful run.
   For small objectives they are mostly overhead; a setting to skip or shorten
   them does not exist yet.
 - **The GLM adjudicator lane** (used only when no premium lane is on) gave a
   valid verdict in one of three live audits before its fixes; those fixes have
-  not been re-verified live. The OpenAI adjudicator gave a valid verdict in all
-  ten live audits.
+  not been re-verified live. The OpenAI adjudicator returned a valid verdict in
+  all nine audits of the two live runs.
 - A headless GLM session always runs at maximum effort: capable, slow, and
   dearer than the plan's base rate suggests.
 - The workspace-evidence capture is bounded (24,000 characters): very large
   changes are summarised by their diff, not shown whole.
+- **Resuming after the plan's 5-hour allowance resets** is tested end to end
+  with a stand-in provider, not yet observed live: the run parks correctly (seen
+  live) and is woken by a timer that has not fired for real yet.
+- Each run works in a fresh, empty workspace; pointing one at an existing folder
+  needs a deployment setting that is not switched on.

@@ -464,7 +464,7 @@ describe("the plan's ceiling, end to end (found live, 2026-11-29)", () => {
     expect(types.indexOf("BUDGET_RESUMED")).toBeLessThan(types.lastIndexOf("DISPATCH"));
     expect(events.filter((e) => e.type === "DIRECTOR_DECISION").map((e) => e.payload["route"])).toEqual(["cli", "done"]);
     expect(events.find((e) => e.type === "RUN_STOPPED")?.payload["reason"]).toMatch(/^objective met/);
-    expect((await service.status(handle.run_id)).at(-1)).toMatch(/^Run is stopped\./);
+    expect((await service.status(handle.run_id)).at(-1)).toMatch(/^Objective met — all 1 required acceptance item\(s\) are completed by a clean audit/);
   }, 30000);
 });
 

@@ -168,7 +168,9 @@ describe("the Manage step over a run", () => {
     expect(report).toContain("Reason: objective met");
     expect(report).toContain("Acceptance: A1: completed; A2: completed");
     expect(report).toContain("Director rounds: 1 of at most 20");
-    expect((await service.status(handle.run_id)).at(-1)).toMatch(/^Run is stopped\./);
+    // A finished run says so — it is not "stopped with records cancelled".
+    const final = await service.status(handle.run_id);
+    expect(final.at(-1)).toBe("Objective met — all 2 required acceptance item(s) are completed by a clean audit. The run is stopped; its report is final-report.md.");
 
     // The subtask sits on the frontier like any probe: under the subgoal, anchored.
     const frontier = JSON.parse(fs.readFileSync(path.join(runDir, "state/graph/frontier.json"), "utf8")) as { nodes: { id: string; anchor?: { knowledge_node_id: string }; meta?: Record<string, unknown> }[]; edges: { src: string; dst: string }[] };

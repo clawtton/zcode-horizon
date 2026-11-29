@@ -95,18 +95,25 @@ audit trail. Ask the bot for the paths; it cannot read the harness host itself.
 
 ## How long it takes, and what it costs
 
+Measured on 2026‑11‑29 through the Long Zcoder bot (planner, director and
+adjudicator on GPT‑6.2 Sol at xhigh; executor on GLM‑5.4):
+
 | Step | Measured |
 |---|---|
-| Ack (run id) | under 10 s |
-| Planning (GPT‑6.2 Sol, xhigh) | 19 s — 420 input / 1,520 output tokens |
-| One executor probe (GLM‑5.4, max effort) | 1.5 – 9 min, 26 – 111 credits at peak rate (half off-peak) |
-| One director decision (GPT‑6.2 Sol) | not yet measured live |
-| One adjudication (GPT‑6.2 Sol) | not yet measured live |
+| Ack (run id) | seconds on the harness side; the bot relays within about a minute |
+| Planning | 24 s — 442 input / 1,915 output tokens |
+| One exploration probe (read-only) | 1.9 – 4.4 min, 61 – 101 GLM credits at peak rate |
+| One director decision | 24 s — 1,972 input / 1,962 output tokens |
+| One executor subtask | 1.9 min, 40 GLM credits (5.3 min, 96 in a harder round) |
+| One adjudication | 18 – 34 s, 2.4 – 5.4k input / 1.4 – 3k output tokens |
+| **A whole small run, objective met** | **15.4 min — 271 GLM credits at peak rate (136 off-peak), ~16k input + ~10.5k output tokens on OpenAI** |
 
 - A run stops spending at **5,000 peak-equivalent credits** (`budget_cap_pec`)
   unless you raise it. OpenAI calls are separate and not in that cap.
 - A run takes at most **20 director rounds** (`mea.max_director_rounds`); each is
   one executor episode and one adjudication.
+- Credits are "peak-equivalent"; calls are half price off peak, so the small run
+  above cost about 136 credits of the plan's allowance.
 - The GLM plan has a **5-hour allowance**; when it runs out, the run parks and
   resumes by itself when it resets. Status says when.
 - Calls are **half price outside Mon–Fri 14:00–18:00 Singapore time**; long
@@ -157,13 +164,42 @@ Ask for `horizon preflight` on the harness host: it makes one small call per
 role (OpenAI planner, OpenAI adjudicator, GLM executor, GLM adjudicator) and
 says exactly which lane is healthy. It runs at every service start.
 
+## The first live runs (2026‑11‑29)
+
+**Run that met its objective.** Objective: *"create a Python package named
+greeter with a function greet(name) that returns 'Hello, <name>!' and a pytest
+test file that proves it for at least three names; the tests must pass."*
+Plan in 24 s, four acceptance items. Three read-only explorations. The director
+scheduled one subtask ("Implement greet(name) in greeter/__init__.py…", all
+four items). The executor wrote the package, the tests and the test runner's own
+result file; the adjudicator read them from the capture and returned
+`complete / clean / aligned`; all four items completed; the run stopped itself:
+`objective met`. Status now ends: *Objective met — all 4 required acceptance
+item(s) are completed by a clean audit.*
+
+**The run just before it did not — and showed why.** Same objective, 24
+minutes, ended by the contract's abandon rule (two director rounds without a
+confirmed result) although the work was done. Three causes, all fixed after it:
+the executor's report block was fenced in a way the parser did not read, so its
+claims were lost; the director asked "the supervisor" to run the tests — a step
+that does not exist; and every fresh executor had to install `pip` and `pytest`
+first (the container now has them).
+
 ## Known limits, stated plainly
 
-- The director loop was built on 2026‑11‑29 and verified end to end with
-  stand-in models; the first full live run through Rakazo is recorded below
-  once it has happened.
-- The adjudicator's verdict was reliable in one of three live audits before the
-  latest fixes; those fixes are being confirmed in a live re-run.
+- **Evidence of "tests pass" is a file, not a run.** The adjudicator cannot
+  execute anything. It reads the test runner's result file from the capture —
+  written by the executor's command, which the executor chose and could fake.
+  It is told to weigh that. Stronger verification means letting the harness run
+  the contract's check commands itself; that is a decision to take deliberately.
+- **Exploration is expensive at max effort.** The three intake probes took
+  8.7 of the 15.4 minutes and 231 of the 271 GLM credits of the successful run.
+  For small objectives they are mostly overhead; a setting to skip or shorten
+  them does not exist yet.
+- **The GLM adjudicator lane** (used only when no premium lane is on) gave a
+  valid verdict in one of three live audits before its fixes; those fixes have
+  not been re-verified live. The OpenAI adjudicator gave a valid verdict in all
+  ten live audits.
 - A headless GLM session always runs at maximum effort: capable, slow, and
   dearer than the plan's base rate suggests.
 - The workspace-evidence capture is bounded (24,000 characters): very large

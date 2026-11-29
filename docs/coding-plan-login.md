@@ -233,6 +233,16 @@ The boot probe proves the result: with an empty GLM allowance the two GLM probes
 still reach the provider (they return the plan's 429, not a startup failure),
 which means the CLI ran and authenticated as that user.
 
+Also inside the container, also lost on recreate: the Python tooling every
+coding executor needs. Without it each fresh session spends minutes and tens of
+thousands of tokens installing it (one live round: 47k output tokens):
+
+```bash
+docker exec -u 0 zcode-horizon sh -c 'export DEBIAN_FRONTEND=noninteractive;
+  apt-get update -qq && apt-get install -y -qq --no-install-recommends python3-venv python3-pip python3-pytest;
+  rm -rf /var/lib/apt/lists/*'
+```
+
 ## Costs observed (GLM-5.4 executor, GLM-5.3 adjudicator, max effort)
 
 | Call | uncached / cached / output tokens | PEC (peak-equivalent) | time |
@@ -254,8 +264,10 @@ PEC are peak-equivalent; at off-peak hours half as many credits are deducted.
 | Catalog pin, per-role copies, stream model check, effort recorded | **verified live** |
 | Off-peak clock deferral of deferrable probes | implemented, tested offline; the 50% off-peak rate is the plan's published rule |
 | Plan ceiling (429/1308): park, hold the rest, wake and resume | **verified live**: ceiling classified with its reset, next probes held by the gate, status line; the timed wake and resume are tested end to end with a stand-in |
-| Auditor verdict header (GLM adjudicator) | **not reliable yet**: of three live audits one was clean, one was refused by the read-only guard (git refreshing `.git/index` — now prevented), one ended with an empty final message (now an error). Not yet re-run. |
-| OpenAI adjudicator against the workspace capture | **verified on a real report**: replaying one of those audits through GPT‑6.2 Sol with the capture gave a valid header in 19 s (4.4k input / 1.6k output tokens) and a verdict grounded in the evidence — it confirmed the new file's bytes from the capture and failed the probe on the executor's own disclosure that `git status` had rewritten `.git/index`. The first replay, before the capture was taught to trust a workspace owned by another uid, showed the adjudicator correctly refusing a bare listing as evidence. |
+| Auditor verdict header (GLM adjudicator) | **not reliable yet**: of three live audits one was clean, one was refused by the read-only guard (git refreshing `.git/index` — now prevented), one ended with an empty final message (now an error). Not re-run: this lane is used only when no premium lane is on. |
+| OpenAI adjudicator against the workspace capture | **verified live, 10 of 10 audits with a valid verdict** (18–34 s, 2.4–5.4k input tokens each). In the run that met its objective it confirmed all four acceptance items from the capture — the package, the tests and the test runner's result file. A replay before the capture trusted a workspace owned by another uid showed it correctly refusing a bare listing as evidence. |
+| Executor report parsing | fixed after a live run: GLM fences its report block three ways and the parser read only one, so finished work could not be confirmed (271-credit run above met its objective after the fix; the 454-credit run before it did not). |
+| The Manage step (director) | **verified live**: the director scheduled the subtask and the run stopped itself with `objective met`. A director replay on an earlier run had routed "have the supervisor run the tests" — no such step; the prompt now says how execution works. |
 | Ticketed off-peak lane from the harness | **not implemented** |
 
 ## Hygiene

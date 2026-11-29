@@ -90,6 +90,8 @@ interface RunState {
   waitingFor: { kind: "ask" | "blocked"; text: string } | null;
   /** Off-peak deferrals cancelled by a stop, for the final report. */
   deferredCancelled: number;
+  /** Why the run ended, once it has. */
+  endReason: string | null;
 }
 
 export interface RunServiceOptions {
@@ -200,6 +202,7 @@ export class RunService {
       directorDoneRefusals: 0,
       waitingFor: null,
       deferredCancelled: 0,
+      endReason: null,
     };
     this.runs.set(runId, state);
     if (!this.opts.governor && this.opts.governorForRun) {
@@ -649,6 +652,7 @@ export class RunService {
       ...(deferred > 0 ? [`- Off-peak deferrals cancelled: ${deferred}`] : []),
       `- Answered from audited task state only (goal §3.3).`,
     ].join("\n") + "\n";
+    state.endReason = reason;
     await writeAtomic(path.join(state.runDir, "final-report.md"), summary);
     await this.writeHandoff(runId);
     if (receipt) await state.events.append("CONTROL_RECEIPT", { command: receipt.command, revision: receipt.revision, status: "applied" });
@@ -790,7 +794,10 @@ export class RunService {
     // so, and when they come back by themselves.
     const parkedForBudget = (await state.frontier.load()).nodes.filter((n) => n.status === "parked" && n.dead_reason?.startsWith(PARKED_FOR_BUDGET)).length;
     const resetAt = budget.quota_resets_at ? Date.parse(budget.quota_resets_at) : Number.NaN;
-    if (state.stopRequested) {
+    if (state.stopRequested && state.endReason?.startsWith("objective met")) {
+      const required = (state.contract?.acceptance ?? []).filter((a) => a.blocking).length;
+      lines.push(`Objective met — all ${required} required acceptance item(s) are completed by a clean audit. The run is stopped; its report is final-report.md.`);
+    } else if (state.stopRequested) {
       lines.push(`Run is stopped. ${pending} pending record(s) cancelled with it.`);
     } else if (state.waitingFor) {
       lines.push(`Waiting for you — the director ${state.waitingFor.kind === "ask" ? "asks" : "is blocked"}: ${state.waitingFor.text.slice(0, 280)}`);

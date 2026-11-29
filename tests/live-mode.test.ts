@@ -10,14 +10,15 @@ import os from "node:os";
 import path from "node:path";
 import { makeSandboxRoot } from "./helpers.ts";
 import { MockAdapter } from "../src/models/mock.ts";
-import { ZCodeAdapter, DEFAULT_DISALLOWED_TOOLS } from "../src/models/zcode.ts";
+import { ALL_SESSION_TOOLS, ZCodeAdapter, DEFAULT_DISALLOWED_TOOLS } from "../src/models/zcode.ts";
 import { RunService } from "../src/api/runs.ts";
 import { BudgetGovernor } from "../src/budget/governor.ts";
 import { OffpeakScheduler } from "../src/budget/offpeak-scheduler.ts";
 import { classifyProviderFailure, routingFor } from "../src/models/failure-classify.ts";
-import { minimalEnv, resolveLiveConfig, resolveZcodeBin, runtimeFlags, selectRuntime } from "../src/orchestrator/live.ts";
+import { CATALOG_SEED_DIR, catalogReport, minimalEnv, refreshCatalog, resolveLiveConfig, resolveZcodeBin, runtimeFlags, selectRuntime } from "../src/orchestrator/live.ts";
 import type { AgentAdapter } from "../src/models/adapter.ts";
 import { loadConfig, type Config } from "../src/config.ts";
+import { runAuthProbe } from "../src/orchestrator/cli.ts";
 
 const TEXT = "Verify the harness can refactor the parser module without breaking its tests.";
 const WIN32 = process.platform === "win32";
@@ -81,6 +82,16 @@ async function latestSeenEnv(dir: string): Promise<Record<string, string>> {
  * Account providers are defined by the CLI's catalog; a personal one carries
  * its key inline, and an empty one is exactly the dead configuration the
  * preflight must refuse. */
+/** The CLI's catalog shape, reduced to what the harness reads: the revision and each provider's model members. */
+function catalogJson(revision: number, models: string[], providerId = ACCOUNT_PROVIDER): string {
+  return JSON.stringify({
+    revision,
+    config: { providerConfigRules: { providerRules: [{ providerId, config: { builtinModelIds: models } }] } },
+  });
+}
+
+const GLM48 = ["GLM-5.4", "GLM-5.3", "GLM-5.3-Flash"]; // catalog revision 48, as fetched from the CDN on 2026-11-29
+
 function providerConfig(providerId: string, modelId: string, apiKey = ""): string {
   const personal = providerId.startsWith("account:")
     ? {}
@@ -209,6 +220,62 @@ describe("ZCode adapter against a stand-in CLI (goal §8)", () => {
     expect(result.error).toContain("no terminal result record");
   }, 30000);
 
+  it.skipIf(WIN32)("facts survive a flood: megabytes of token records cannot push the model or effort out of the stream", async () => {
+    // A max-effort answer emits ~20k `model.streaming` records (several MB). Reading them from a
+    // tail buffer lost `turn.started` — the only record that names the effort.
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "zcode-flood-"));
+    const bin = await writeFakeZcode(
+      dir,
+      [
+        `node -e '`,
+        `const w=(o)=>process.stdout.write(JSON.stringify(o)+"\\n");`,
+        `w({type:"turn.started",payload:{intent:{modelSelection:{providerId:"account:bigmodel-individual-coding-plan",modelId:"GLM-5.4",options:{reasoningLevel:"max"}}}}});`,
+        `w({type:"session.updated",payload:{providerId:"account:bigmodel-individual-coding-plan",modelId:"GLM-5.4",messageCount:5}});`,
+        `for(let i=0;i<25000;i++) w({type:"model.streaming",payload:{text:"x".repeat(240),i}});`,
+        `w({type:"turn.completed",payload:{response:"OK",usage:{source:"provider",inputTokens:13399,outputTokens:234,cacheReadTokens:2688}}});`,
+        `w({type:"result",response:"OK",usage:{inputTokens:13399,outputTokens:234}});`,
+        `'`,
+      ].join("\n"),
+    );
+    const adapter = new ZCodeAdapter({ bin, mode: "plan", dataBaseRoot: path.join(dir, "sessions"), baseEnv: { PATH: process.env["PATH"]! } });
+    const result = await adapter.runEpisode("probe", { cwd: dir, env: {} }, { max_duration_seconds: 60 });
+    expect(result.status).toBe("done");
+    expect(result.metadata["model"]).toBe("GLM-5.4");
+    expect(result.metadata["reasoning_level"]).toBe("max");
+    expect(result.metadata["usage"]).toMatchObject({ input_tokens: 10711, cached_tokens: 2688, output_tokens: 234 });
+    expect(result.metadata["usage_source"]).toBe("turn.completed");
+    // The evidence log stays bounded: the flood is dropped, the answer is kept.
+    expect(result.actions_log.length).toBeLessThan(210_000);
+    expect(result.actions_log).toContain('"type":"result"');
+    expect(result.actions_log).not.toContain('"type":"turn.started"');
+  }, 90000);
+
+  it.skipIf(WIN32)("a session killed at the wall-time still reports the model, the effort, and the spend so far", async () => {
+    // Before: a killed planner session recorded 0 tokens although it had made three model requests.
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "zcode-killed-"));
+    const bin = await writeFakeZcode(
+      dir,
+      [
+        `node -e '`,
+        `const w=(o)=>process.stdout.write(JSON.stringify(o)+"\\n");`,
+        `w({type:"turn.started",payload:{intent:{modelSelection:{providerId:"account:bigmodel-individual-coding-plan",modelId:"GLM-5.4",options:{reasoningLevel:"max"}}}}});`,
+        `w({type:"session.updated",payload:{providerId:"account:bigmodel-individual-coding-plan",modelId:"GLM-5.4",messageCount:5}});`,
+        `w({type:"session.updated",payload:{usage:{inputTokens:21000,outputTokens:900,cacheReadTokens:3000}}});`,
+        `w({type:"session.updated",payload:{usage:{inputTokens:33000,outputTokens:1500,cacheReadTokens:9000}}});`,
+        `'`,
+        `sleep 30 & wait`,
+      ].join("\n"),
+    );
+    const adapter = new ZCodeAdapter({ bin, mode: "plan", dataBaseRoot: path.join(dir, "sessions"), baseEnv: { PATH: process.env["PATH"]! } });
+    const result = await adapter.runEpisode("probe", { cwd: dir, env: {} }, { max_duration_seconds: 2 });
+    expect(result.status).toBe("timeout");
+    expect(result.metadata["model"]).toBe("GLM-5.4");
+    expect(result.metadata["reasoning_level"]).toBe("max");
+    // The latest running total, as disjoint classes — a lower bound on what was really spent.
+    expect(result.metadata["usage"]).toMatchObject({ input_tokens: 24000, cached_tokens: 9000, output_tokens: 1500 });
+    expect(result.metadata["usage_source"]).toBe("session.updated");
+  }, 30000);
+
   it.skipIf(WIN32)("wall_time kills the whole process tree and reports a timeout", async () => {
     const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "zcode-adapter-"));
     const bin = await writeFakeZcode(dir, `sleep 30 & wait`);
@@ -218,6 +285,126 @@ describe("ZCode adapter against a stand-in CLI (goal §8)", () => {
     expect(Date.now() - started).toBeLessThan(15_000);
     expect(result.status).toBe("timeout");
     expect(result.error).toContain("wall_time");
+  }, 30000);
+});
+
+describe("the intake expansion phase", () => {
+  it("status answers while the planner is still running, and a stop during it is final", async () => {
+    const { cfg } = await makeSandboxRoot();
+    const realAnswer = fs.readFileSync(path.join(import.meta.dirname, "fixtures/intake/expansion.glm-5.4.toolless.md"), "utf8");
+    let release!: (result: { status: "done"; actions_log: string; duration_ms: number; metadata: Record<string, unknown> }) => void;
+    const slowPlanner: AgentAdapter = {
+      name: "mock-slow-planner",
+      runEpisode: () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    };
+    const service = new RunService(cfg, { ...mockAdapters(), planner: slowPlanner }, { runsRoot: path.join(cfg.root, "runs") });
+    const handle = service.createOperatorRun({ text: TEXT, chat_id: "c", sender_id: "test-sender" });
+
+    // On the mock the expansion is instant, so nothing ever showed `status` waiting on it. A live
+    // planner runs for minutes, and the bot's status request hung for the whole expansion.
+    const lines = await Promise.race([
+      service.status(handle.run_id),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("status blocked on the expansion")), 2000)),
+    ]);
+    expect(lines).toHaveLength(4);
+    expect(lines[1]).toMatch(/^Last adjudicated: none yet — the planner is still expanding the objective \(\d+s so far\)$/);
+    expect(lines[3]).toMatch(/a stop is acknowledged within 30s and the run then never starts/);
+
+    // Stop while the planner is still running; the control command must land before the answer does.
+    const stopping = service.stop(handle.run_id, "test-sender");
+    const runDir = path.join(cfg.root, "runs", handle.run_id);
+    // The event log is created by the intake's first append, which is async: read what exists.
+    const soFar = (): Event[] => (fs.existsSync(path.join(runDir, "state/events.jsonl")) ? readEvents(runDir) : []);
+    for (let i = 0; i < 100 && !soFar().some((e) => e.type === "CONTROL_COMMAND"); i++) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(soFar().some((e) => e.type === "CONTROL_COMMAND")).toBe(true);
+    // The planner finishes anyway: a perfectly good answer, arriving after the stop.
+    release({ status: "done", actions_log: "", duration_ms: 1, metadata: { report: realAnswer, model: "GLM-5.4" } });
+    await stopping;
+
+    const types = readEvents(runDir).map((e) => e.type);
+    expect(types).toContain("BRIEF_EXPANDED"); // the answer was kept for the record
+    expect(types).toContain("RUN_STOPPED");
+    expect(types).not.toContain("RUN_STARTED"); // …and the run never started after its own stop
+    for (const never of ["CLAIM", "DISPATCH", "EXECUTOR_REPORT"]) expect(types).not.toContain(never);
+    expect((await service.status(handle.run_id)).at(-1)).toMatch(/^Run is stopped\./);
+  }, 30000);
+
+  it("once the planner is done, status describes the run even while the first probe is still executing", async () => {
+    // The intake flag must follow the PLANNER, not the promise that also covers the first
+    // probe rounds: a live run reported "still expanding" half a minute after RUN_STARTED.
+    const { cfg } = await makeSandboxRoot();
+    const realAnswer = fs.readFileSync(path.join(import.meta.dirname, "fixtures/intake/expansion.glm-5.4.toolless.md"), "utf8");
+    const quickPlanner: AgentAdapter = {
+      name: "mock-planner",
+      runEpisode: async () => ({ status: "done", actions_log: "", duration_ms: 1, metadata: { report: realAnswer, model: "GLM-5.4" } }),
+    };
+    let release!: () => void;
+    const stuckExecutor: AgentAdapter = {
+      name: "mock-stuck-executor",
+      runEpisode: () => new Promise((resolve) => void (release = () => resolve({ status: "done", actions_log: "", duration_ms: 1, metadata: {} }))),
+    };
+    const service = new RunService(cfg, { primary: stuckExecutor, secondary: new MockAdapter({ model: "glm-5.3-mock" }), planner: quickPlanner }, {
+      runsRoot: path.join(cfg.root, "runs"),
+    });
+    const handle = service.createOperatorRun({ text: TEXT, chat_id: "c", sender_id: "test-sender" });
+    const runDir = path.join(cfg.root, "runs", handle.run_id);
+    const soFar = (): Event[] => (fs.existsSync(path.join(runDir, "state/events.jsonl")) ? readEvents(runDir) : []);
+    for (let i = 0; i < 500 && !soFar().some((e) => e.type === "DISPATCH"); i++) await new Promise((r) => setTimeout(r, 20));
+    expect(soFar().some((e) => e.type === "DISPATCH")).toBe(true); // the first probe is executing
+
+    const lines = await Promise.race([
+      service.status(handle.run_id),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("status blocked on the first probe")), 2000)),
+    ]);
+    expect(lines.join("\n")).not.toMatch(/still expanding/);
+    expect(lines[1]).toMatch(/^Last adjudicated: /);
+    expect(lines[3]).toMatch(/^Next: \d+ pending record\(s\)/);
+
+    for (let i = 0; i < 500 && release === undefined; i++) await new Promise((r) => setTimeout(r, 20)); // the executor is in its episode
+    release!();
+    await service.stop(handle.run_id, "test-sender");
+    expect(soFar().map((e) => e.type)).toContain("RUN_STOPPED");
+  }, 30000);
+});
+
+describe("an exhausted plan allowance", () => {
+  it("status says when it returns, and a boot probe on it parks instead of refusing (found live, 2026-11-29)", async () => {
+    const { cfg } = await makeSandboxRoot();
+    const governor = new BudgetGovernor(cfg.horizon, cfg.rateCalendar, { capPec: cfg.defaultEnvelope.budget_cap_pec });
+    const service = new RunService(cfg, mockAdapters(), { runsRoot: path.join(cfg.root, "runs"), governor });
+    const handle = service.createOperatorRun({ text: TEXT, chat_id: "c", sender_id: "test-sender" });
+    await service.waitForExpansion(handle.run_id);
+    await service.stop(handle.run_id, "test-sender");
+    governor.markQuotaFailure("2099-01-01T10:22:56.000Z");
+    const line = (await service.status(handle.run_id)).find((l) => l.startsWith("Budget:"))!;
+    expect(line).toMatch(/^Budget: EXHAUSTED \((?:peak|off-peak)\) — [\d.]+\/5000 PEC; plan quota resets at 2099-01-01 18:22 SGT Asia\/Singapore; /);
+
+    // The boot probe: the plan's own ceiling is a condition the run parks through, not a broken credential.
+    const asRuntime = (result: { status: "error"; actions_log: string; error: string; duration_ms: number; metadata: Record<string, unknown> }) =>
+      ({ authProbe: async () => [{ label: "executor", providerFile: "/x/executor.json", result }] }) as unknown as Parameters<typeof runAuthProbe>[0];
+    const parked: string[] = [];
+    const refused = await runAuthProbe(
+      asRuntime({ status: "error", actions_log: "", error: "[1308][已达到 5 小时的使用上限。您的限额将在 2099-01-01 18:22:56 重置。] responseStatus: 429", duration_ms: 1, metadata: {} }),
+      (l) => void parked.push(l),
+    );
+    expect(refused).toBe(false);
+    expect(parked.join("\n")).toMatch(/PROBE executor: plan quota exhausted — episodes park until the provider's reset at 2099-01-01 18:22 SGT Asia\/Singapore/);
+    expect(parked.join("\n")).not.toMatch(/PREFLIGHT: FAILED/);
+
+    // Anything else that fails at boot still refuses to run.
+    const refused2: string[] = [];
+    const dead = await runAuthProbe(
+      asRuntime({ status: "error", actions_log: "", error: "401 unauthorized: invalid api_key", duration_ms: 1, metadata: { requested_model: "GLM-5.4" } }),
+      (l) => void refused2.push(l),
+    );
+    expect(dead).toBe(true);
+    expect(refused2.join("\n")).toMatch(/PROBE executor: FAILED — 401 unauthorized: invalid api_key/);
+    expect(refused2.at(-1)).toMatch(/PREFLIGHT: FAILED/);
   }, 30000);
 });
 
@@ -306,6 +493,50 @@ describe("live budget wiring (goal §6.3)", () => {
     expect(calls.filter((e) => e.payload["lane"] === "premium")).toHaveLength(3);
     expect(ledger).toHaveLength(4); // planner + 3 executors; the 3 premium audits stay out of the PEC ledger
     expect(ledger.every((e) => e.payload["role"] !== "auditor")).toBe(true);
+  }, 30000);
+});
+
+describe("the premium auditor's fallback (docs/two-lane-design.md)", () => {
+  it("a premium auditor that cannot answer is replaced by the GLM adjudicator, and the audit says so", async () => {
+    const { cfg } = await makeSandboxRoot();
+    const failing: AgentAdapter = {
+      name: "premium:gpt-test",
+      runEpisode: async () => ({ status: "error", actions_log: "", duration_ms: 3, error: "premium API HTTP 429: rate limit exceeded", metadata: { role: "premium", model: "gpt-test" } }),
+    };
+    const glm = new MockAdapter({ model: "glm-5.3-mock" });
+    const service = new RunService(cfg, { primary: new MockAdapter({ model: "glm-5.4-mock" }), secondary: glm, auditor: failing }, {
+      runsRoot: path.join(cfg.root, "runs"),
+      governorForRun: () => new BudgetGovernor(cfg.horizon, cfg.rateCalendar, { capPec: cfg.defaultEnvelope.budget_cap_pec }),
+    });
+    const handle = service.createOperatorRun({ text: TEXT, chat_id: "c", sender_id: "test-sender" });
+    await service.waitForExpansion(handle.run_id);
+    const events = readEvents(path.join(cfg.root, "runs", handle.run_id));
+
+    // Every audit was still produced — by the GLM adjudicator — and is marked as the fallback.
+    const audits = events.filter((e) => e.type === "AUDIT_REPORT");
+    expect(audits.length).toBeGreaterThanOrEqual(3);
+    expect(audits.every((e) => e.payload["degraded"] === true && e.payload["auditor"] === glm.name)).toBe(true);
+    expect(events.filter((e) => e.type === "ADJUDICATED").length).toBe(audits.length);
+    // The failed premium calls are on record (their own tokens, never PEC); the GLM audits are priced.
+    const premiumCalls = events.filter((e) => e.type === "MODEL_CALL" && e.payload["lane"] === "premium");
+    expect(premiumCalls.length).toBe(audits.length);
+    const priced = events.filter((e) => e.type === "BUDGET_LEDGER" && e.payload["role"] === "auditor");
+    expect(priced.length).toBe(audits.length);
+    await service.stop(handle.run_id, "test-sender");
+  }, 30000);
+
+  it("a premium auditor that answers is used as is", async () => {
+    const { cfg } = await makeSandboxRoot();
+    const premium = fakePremiumAdapter();
+    const service = new RunService(cfg, { ...mockAdapters(), auditor: premium }, {
+      runsRoot: path.join(cfg.root, "runs"),
+      governorForRun: () => new BudgetGovernor(cfg.horizon, cfg.rateCalendar, { capPec: cfg.defaultEnvelope.budget_cap_pec }),
+    });
+    const handle = service.createOperatorRun({ text: TEXT, chat_id: "c", sender_id: "test-sender" });
+    await service.waitForExpansion(handle.run_id);
+    const audits = readEvents(path.join(cfg.root, "runs", handle.run_id)).filter((e) => e.type === "AUDIT_REPORT");
+    expect(audits.every((e) => e.payload["degraded"] === false && e.payload["auditor"] === premium.name)).toBe(true);
+    await service.stop(handle.run_id, "test-sender");
   }, 30000);
 });
 
@@ -478,6 +709,17 @@ describe("runtime selection (src/orchestrator/live.ts)", () => {
     expect(live.banner.join("\n")).toMatch(/BUDGET: governor on — per-run cap 5000 PEC/);
     expect(live.banner.join("\n")).toMatch(/OFF-PEAK: deferral on/);
     expect(live.banner.join("\n")).not.toMatch(/WARNING/);
+    // Each role's sessions are launched with only the tools that role's job needs.
+    const argvOf = (adapter: unknown): string[] => (adapter as ZCodeAdapter).argv("x", { cwd: "/tmp", env: {} });
+    const toolsAfter = (argv: string[]) => argv[argv.indexOf("--disallowed-tools") + 1]!.split(/\s+/);
+    expect(toolsAfter(argvOf(live.adapters.primary))).toEqual(expect.arrayContaining(["Agent", "AskUserQuestion"]));
+    expect(toolsAfter(argvOf(live.adapters.primary))).not.toContain("Bash");
+    expect(toolsAfter(argvOf(live.adapters.secondary))).toEqual(expect.arrayContaining(["Agent", "WebFetch", "AskUserQuestion"]));
+    expect(toolsAfter(argvOf(live.adapters.planner))).toEqual(ALL_SESSION_TOOLS.split(/\s+/));
+    // And in the language the operator chose: the plan's China endpoint answers in Chinese as readily as English.
+    const executorArgv = argvOf(live.adapters.primary);
+    expect(executorArgv[executorArgv.indexOf("--locale") + 1]).toBe("en-US");
+    expect(live.banner.join("\n")).toMatch(/TOOLS: executor keeps its tools minus .*; adjudicator minus .*; planner gets none \(the expansion needs none\)\./);
 
     // A global daily cap switches to one shared governor; offpeak_defer=false (or --no-defer) drops the scheduler.
     cfg.horizon.budget.global_daily_cap_pec = 20000;
@@ -535,10 +777,68 @@ describe("runtime selection (src/orchestrator/live.ts)", () => {
     await fsp.writeFile(path.join(authDir, "credential-secret"), "k".repeat(64));
     cfg.horizon.models.zcode_live.credential_secret_file = path.join(authDir, "credential-secret");
 
+    // With the store in place, what is left is WHICH model runs. The banner and the prompts name it through
+    // mea.*_model, so that has to agree with the role file.
+    await expect(selectRuntime(cfg, runtimeFlags({}))).rejects.toThrow(/executor role file selects GLM-5\.3-Flash but mea\.primary_model says "glm-5\.4"/);
+    cfg.horizon.mea.primary_model = "GLM-5.3-Flash";
+    cfg.horizon.mea.secondary_model = "GLM-5.3-Flash";
+
     // Store and key in place: live, and the banner names the login it runs on.
     const live = await selectRuntime(cfg, runtimeFlags({}));
     expect(live.mode).toBe("live");
     expect(live.banner.join("\n")).toMatch(new RegExp(`AUTH: coding-plan login — ${ACCOUNT_PROVIDER}/GLM-5\\.3-Flash, store ${path.join(authDir, "credentials.json")}`));
+    // No catalog pinned: an account provider resolves its model against whatever catalog the CLI bundled.
+    expect(live.banner.join("\n")).toMatch(/WARNING: no catalog pinned/);
+
+    // The failure seen live: the CLI's bundled catalog (revision 44) had no GLM-5.4, so a session asked for
+    // GLM-5.4 silently ran GLM-5.3. A pinned catalog turns that into a refusal before anything spends.
+    const catalog = path.join(dir, "zcode-builtin.json");
+    await fsp.writeFile(catalog, catalogJson(44, ["GLM-5.3", "GLM-5.3-Flash"]));
+    cfg.horizon.models.zcode_live.builtin_provider_config_file = catalog;
+    cfg.horizon.mea.primary_model = "GLM-5.4";
+    await fsp.writeFile(executor, providerConfig(ACCOUNT_PROVIDER, "GLM-5.4"));
+    await expect(selectRuntime(cfg, runtimeFlags({}))).rejects.toThrow(
+      /executor role file selects account:bigmodel-individual-coding-plan\/GLM-5\.4, but the pinned catalog \(revision 44\) lists only \[GLM-5\.3, GLM-5\.3-Flash\] for it\./,
+    );
+    expect(catalogReport(cfg, runtimeFlags({}))).toMatchObject({ ok: false });
+    await fsp.writeFile(catalog, catalogJson(48, GLM48));
+    cfg.horizon.mea.secondary_model = "GLM-5.3";
+    const adjudicatorFile = path.join(dir, "adjudicator.json");
+    await fsp.writeFile(adjudicatorFile, providerConfig(ACCOUNT_PROVIDER, "GLM-5.3"));
+    goLive(cfg, rel, path.relative(cfg.root, adjudicatorFile));
+    const pinned = await selectRuntime(cfg, runtimeFlags({}));
+    expect(pinned.banner.join("\n")).toMatch(/CATALOG: revision 48 pinned/);
+    expect(pinned.banner.join("\n")).not.toMatch(/WARNING: no catalog pinned/);
+    // A headless session can only run the FIRST model listed for its provider (seen live: GLM-5.4 listed
+    // first, a request for GLM-5.3 ran GLM-5.4). GLM-5.4 is first, so the executor uses the pinned file as
+    // is; the adjudicator's GLM-5.3 is not, so that role gets a copy with it listed first.
+    const escape = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const adjudicatorCatalog = path.join(dir, "role-account_bigmodel-individual-coding-plan-GLM-5.3.json");
+    expect(pinned.banner.join("\n")).toMatch(new RegExp(`CATALOG: the adjudicator runs GLM-5\\.3 through a copy with it listed first — ${escape(adjudicatorCatalog)}`));
+    const membersOf = async (file: string): Promise<string[]> =>
+      (JSON.parse(await fsp.readFile(file, "utf8")) as { config: { providerConfigRules: { providerRules: { config: { builtinModelIds: string[] } }[] } } }).config.providerConfigRules.providerRules[0]!.config.builtinModelIds;
+    expect(await membersOf(catalog)).toEqual(GLM48); // the pinned file is left as fetched
+    expect(await membersOf(adjudicatorCatalog)).toEqual(["GLM-5.3", "GLM-5.4", "GLM-5.3-Flash"]); // same members, GLM-5.3 first
+    expect(catalogReport(cfg, runtimeFlags({}))).toMatchObject({ ok: true });
+    // Each role's session is handed its own catalog through the CLI's own env.
+    const roleProbes = await pinned.authProbe!();
+    expect(roleProbes.map((p) => p.label)).toEqual(["executor", "adjudicator"]);
+    expect((await latestSeenEnv(dir))["ZCODE_BUILTIN_PROVIDER_CONFIG_FILE"]).toBe(adjudicatorCatalog); // the last session was the adjudicator's
+    expect(fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith("zcode-horizon-probe-"))).toEqual([]);
+    // A pinned file that is not a catalog is refused as such.
+    await fsp.writeFile(catalog, "{not json");
+    await expect(selectRuntime(cfg, runtimeFlags({}))).rejects.toThrow(/built-in provider catalog not found or not readable JSON/);
+    // The off-peak provider is in the catalog and still unusable: refused by name, because the real CLI does not
+    // error on it — it runs the ordinary plan's first model on ordinary quota.
+    await fsp.writeFile(catalog, catalogJson(48, GLM48));
+    await fsp.writeFile(executor, providerConfig("account:bigmodel-offpeak-idle-plan", "GLM-5.3-Flash"));
+    await expect(selectRuntime(cfg, runtimeFlags({}))).rejects.toThrow(/a headless session cannot run that provider/);
+    // Back to the unpinned setup for the rest of this test.
+    cfg.horizon.models.zcode_live.builtin_provider_config_file = "";
+    goLive(cfg, rel);
+    cfg.horizon.mea.primary_model = "GLM-5.3-Flash";
+    cfg.horizon.mea.secondary_model = "GLM-5.3-Flash";
+    await fsp.writeFile(executor, providerConfig(ACCOUNT_PROVIDER, "GLM-5.3-Flash"));
 
     // The probe is a plan-mode session with the executor's exact env: the store reaches it, nothing else is shared.
     const probes = await live.authProbe!();
@@ -557,6 +857,8 @@ describe("runtime selection (src/orchestrator/live.ts)", () => {
     const adjudicator = path.join(dir, "adjudicator.json");
     await fsp.writeFile(adjudicator, providerConfig(ACCOUNT_PROVIDER, "GLM-5.3"));
     goLive(cfg, rel, path.relative(cfg.root, adjudicator));
+    await expect(selectRuntime(cfg, runtimeFlags({}))).rejects.toThrow(/adjudicator role file selects GLM-5\.3 but mea\.secondary_model says "GLM-5\.3-Flash"/);
+    cfg.horizon.mea.secondary_model = "GLM-5.3";
     expect(await (await selectRuntime(cfg, runtimeFlags({}))).authProbe!()).toHaveLength(2);
     await fsp.writeFile(adjudicator, providerConfig("personal-plan", "glm-5.3", ""));
     await expect(selectRuntime(cfg, runtimeFlags({}))).rejects.toThrow(/adjudicator provider config selects "personal-plan" \(glm-5\.3\) with an EMPTY access\.apiKey/);
@@ -564,9 +866,77 @@ describe("runtime selection (src/orchestrator/live.ts)", () => {
     // An inline key is the other supported route, and the banner says which one is in use.
     await fsp.writeFile(executor, providerConfig("personal-plan", "glm-5.4", "sk-test-not-a-real-key"));
     goLive(cfg, rel);
+    cfg.horizon.mea.primary_model = "glm-5.4";
     cfg.horizon.models.zcode_live.credentials_file = "";
     cfg.horizon.models.zcode_live.credential_secret_file = "";
-    expect((await selectRuntime(cfg, runtimeFlags({}))).banner.join("\n")).toMatch(/AUTH: API key in the provider config — personal-plan\/glm-5\.4\./);
+    const inline = (await selectRuntime(cfg, runtimeFlags({}))).banner.join("\n");
+    expect(inline).toMatch(/AUTH: API key in the provider config — personal-plan\/glm-5\.4\./);
+    // A personal provider lists its own models, so no catalog is needed and none is asked for.
+    expect(inline).toMatch(/CATALOG: not needed/);
+    expect(inline).not.toMatch(/WARNING: no catalog pinned/);
+  }, 30000);
+
+  it("`horizon catalog`: reports what is pinned, and --refresh fetches the current catalog through one real session", async () => {
+    const { cfg, root } = await makeSandboxRoot();
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "zcode-catalog-"));
+    // The stand-in CLI does what the real one does when it starts from an older bundled catalog: it fetches the
+    // current revision into its own data dir (<data>/.zcode/v2/runtime/provider/…) and then answers.
+    const bin = await writeFakeZcode(
+      dir,
+      [
+        `P="$ZCODE_DATA_BASE_DIR/.zcode/v2/runtime/provider/linux-x86_64/0.0.0-dev/endpoint-test"; mkdir -p "$P"`,
+        `printf '%s' '${catalogJson(48, GLM48)}' > "$P/zcode-builtin.json"`,
+        `printf '%s\\n' '{"type":"session.updated","payload":{"providerId":"${ACCOUNT_PROVIDER}","modelId":"GLM-5.4"}}' '{"type":"result","response":"OK","usage":{"inputTokens":10,"outputTokens":1}}'`,
+      ].join("\n"),
+    );
+    const executor = path.join(dir, "executor.json");
+    await fsp.writeFile(executor, providerConfig(ACCOUNT_PROVIDER, "GLM-5.4"));
+    const authDir = path.join(dir, "zcode-auth");
+    await fsp.mkdir(authDir, { recursive: true });
+    await fsp.writeFile(path.join(authDir, "credentials.json"), "{}");
+    await fsp.writeFile(path.join(authDir, "credential-secret"), "k".repeat(64));
+    Object.assign(cfg.horizon.models.zcode_live, {
+      bin,
+      provider_config_file: path.relative(root, executor),
+      adjudicator_provider_config_file: "",
+      credentials_file: path.join(authDir, "credentials.json"),
+      credential_secret_file: path.join(authDir, "credential-secret"),
+      builtin_provider_config_file: "",
+    });
+    cfg.horizon.mea.primary_model = "GLM-5.4";
+    cfg.horizon.models.mode = "zcode-live";
+
+    // Nothing pinned: the report says so and is not ok.
+    const unpinned = catalogReport(cfg, runtimeFlags({}));
+    expect(unpinned.ok).toBe(false);
+    expect(unpinned.lines.join("\n")).toMatch(/CATALOG: none pinned/);
+
+    // A stale pin (the bundled revision 44) is refused, naming what would have run instead.
+    const catalog = path.join(dir, "zcode-builtin.json");
+    await fsp.writeFile(catalog, catalogJson(44, ["GLM-5.3", "GLM-5.3-Flash"]));
+    cfg.horizon.models.zcode_live.builtin_provider_config_file = catalog;
+    const stale = catalogReport(cfg, runtimeFlags({}));
+    expect(stale.ok).toBe(false);
+    expect(stale.lines.join("\n")).toMatch(/executor: .*lists only \[GLM-5\.3, GLM-5\.3-Flash\] for it\./);
+
+    // --refresh: one session in the persistent seed dir fetches the catalog; the newest file is pinned.
+    const refreshed = await refreshCatalog(cfg, runtimeFlags({}));
+    expect(refreshed).toMatchObject({ path: catalog, from: 44, to: 48 });
+    expect(refreshed.call.status).toBe("done");
+    expect(fs.existsSync(path.join(root, CATALOG_SEED_DIR))).toBe(true); // the download outlived the session
+    expect(fs.readFileSync(catalog, "utf8")).toBe(catalogJson(48, GLM48));
+    const fresh = catalogReport(cfg, runtimeFlags({}));
+    expect(fresh.ok).toBe(true);
+    expect(fresh.lines.join("\n")).toMatch(/CATALOG: revision 48/);
+    expect(fresh.lines.join("\n")).toMatch(/executor: account:bigmodel-individual-coding-plan\/GLM-5\.4 — resolves to that model \(listed first\)/);
+    expect((await selectRuntime(cfg, runtimeFlags({}))).banner.join("\n")).toMatch(/CATALOG: revision 48 pinned/);
+    // A role on a model that is not first is reported as resolving through a per-role copy.
+    await fsp.writeFile(path.join(dir, "adjudicator.json"), providerConfig(ACCOUNT_PROVIDER, "GLM-5.3-Flash"));
+    cfg.horizon.models.zcode_live.adjudicator_provider_config_file = path.join(dir, "adjudicator.json");
+    cfg.horizon.mea.secondary_model = "GLM-5.3-Flash";
+    const withFlash = catalogReport(cfg, runtimeFlags({}));
+    expect(withFlash.ok).toBe(true);
+    expect(withFlash.lines.join("\n")).toMatch(/adjudicator: account:bigmodel-individual-coding-plan\/GLM-5\.3-Flash — resolves to that model \(through a copy with it listed first: .*role-account_bigmodel-individual-coding-plan-GLM-5\.3-Flash\.json\)/);
   }, 30000);
 
   it("the premium lane overlays planner and auditor; the executor stays on ZCode, and the banner names it", async () => {

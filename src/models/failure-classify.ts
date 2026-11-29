@@ -23,6 +23,8 @@ export interface ProviderFailure {
   kind: ProviderFailureKind;
   abort_reason: string;
   message: string;
+  /** For `quota`: when the provider says the allowance returns (ISO), if it says. */
+  reset_at?: string;
 }
 
 const CLASSIFIERS: { kind: ProviderFailureKind; pattern: RegExp }[] = [
@@ -37,7 +39,10 @@ const CLASSIFIERS: { kind: ProviderFailureKind; pattern: RegExp }[] = [
   {
     kind: "quota",
     // Z.ai credit-plan wording added (goal §6.1/§8): credit balance, spend cap.
-    pattern: /(?:insufficient[_ -]?quota|quota exceeded|credit balance|billing.{0,40}(?:required|disabled|limit)|spend limit|usage limit|insufficient credit|credits? exhausted|额度(?:不足|已用尽|超限)|计费.{0,20}(?:限制|禁用))/is,
+    // The BigModel plan's 5-hour/weekly ceiling answers HTTP 429 with code 1308 and
+    // "已达到 5 小时的使用上限 … 将在 <time> 重置" (found live, 2026-11-29): a quota,
+    // not a rate limit — it must park the run, not be retried.
+    pattern: /(?:insufficient[_ -]?quota|quota exceeded|credit balance|billing.{0,40}(?:required|disabled|limit)|spend limit|usage limit|insufficient credit|credits? exhausted|额度(?:不足|已用尽|超限)|计费.{0,20}(?:限制|禁用)|\[1308\]|使用上限|已达到.{0,24}上限|(?:usage|quota|rate limit|credit).{0,40}(?:limit (?:reached|exceeded)|exhausted|will reset|resets? at)|exceeded your (?:usage|current quota|quota))/is,
   },
   {
     kind: "rate_limit",
@@ -85,7 +90,12 @@ export function classifyProviderFailure(candidate: FailureCandidate): ProviderFa
   }
   for (const { kind, pattern } of CLASSIFIERS) {
     if (pattern.test(combined)) {
-      return { kind, abort_reason: `provider_${kind}`, message: firstLine(combined) };
+      return {
+        kind,
+        abort_reason: `provider_${kind}`,
+        message: firstLine(combined),
+        ...(kind === "quota" && quotaResetAt(candidate.error ?? "") ? { reset_at: quotaResetAt(candidate.error ?? "")! } : {}),
+      };
     }
   }
   return { kind: "provider_error", abort_reason: "provider_error", message: firstLine(candidate.error ?? combined) || "agent runtime failed" };
@@ -106,6 +116,25 @@ export function routingFor(failure: ProviderFailure): "exhausted" | "escalate" |
     default:
       return "fail_round";
   }
+}
+
+/** When a provider says an exhausted allowance returns, as an ISO instant.
+ * The BigModel plan writes Beijing wall-clock time ("2026-11-29 18:22:56 重置");
+ * an ISO timestamp is taken as written. */
+export function quotaResetAt(text: string): string | null {
+  const iso = /(?:resets?|重置)[^\n]{0,60}?(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)/i.exec(text)
+    ?? /(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)[^\n]{0,60}?(?:resets?|重置)/i.exec(text);
+  if (iso) {
+    const at = Date.parse(iso[1]!);
+    return Number.isFinite(at) ? new Date(at).toISOString() : null;
+  }
+  const beijing = /(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2})?)[^\n]{0,12}?(?:重置|resets?)/i.exec(text)
+    ?? /(?:将在|will reset|resets? at)[^\n]{0,12}?(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2})?)/i.exec(text);
+  if (beijing) {
+    const at = Date.parse(`${beijing[1]}T${beijing[2]}${beijing[2]!.length === 5 ? ":00" : ""}+08:00`);
+    return Number.isFinite(at) ? new Date(at).toISOString() : null;
+  }
+  return null;
 }
 
 function clean(text: string, limit: number): string {

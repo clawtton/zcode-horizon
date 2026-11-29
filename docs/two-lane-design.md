@@ -9,8 +9,8 @@ authority, permissions, or acceptance.
 
 | Lane | Provider | Roles | Can do | Can never do |
 |---|---|---|---|---|
-| **Premium** (config `models.premium`) | Any OpenAI-compatible or Anthropic-compatible API (OpenAI, Claude, Gemini-compat endpoint, gateway) — one config block: `api_style`, `base_url`, `model`, `api_key_env` | **Planner** (intake analysis, setup plan, probe decomposition, replanning) and **Auditor** (independent verification of milestones/final deliverable) | Read versioned, redacted, size-bounded *text packets* assembled by the supervisor; return findings | Touch the filesystem, run commands, dispatch jobs, write acceptance state, change caps/permissions, see executor trajectories or raw host paths |
-| **Execution** (config `models.mode=zcode-live`, `models.zcode_live`) | GLM via the supported ZCode CLI (`zcode -p`, stream-json) | **Executor** probes (scout, implement, run allowed tests, assemble evidence) and **cheap** ops (status summarization, classification) | Mutate only their scoped workspace attempt; run allowlisted tests; produce evidence artifacts | Accept their own work, touch the control plane or OpenAI credentials, egress beyond the envelope, escalate privileges |
+| **Premium** (config `models.premium`) | Any OpenAI-compatible or Anthropic-compatible API (OpenAI, Claude, Gemini-compat endpoint, gateway) — one config block: `api_style`, `base_url`, `model`, `api_key_env` / `api_key_file` | **Planner** (intake analysis: the run brief, contract, acceptance criteria, ambiguities) and **Auditor** (independent review of a probe's result) | Read the *text packet* the supervisor assembles (prompt, executor report, task state); return findings | Touch the filesystem, run commands, dispatch jobs, write acceptance state, change caps/permissions, see executor trajectories or raw host paths |
+| **Execution** (config `models.mode=zcode-live`, `models.zcode_live`) | GLM on the coding plan, through the supported ZCode CLI (`zcode -p`, stream-json) | **Executor** probes (scout, implement, run allowed tests, assemble evidence); when no premium lane is on, also planner and adjudicator | Mutate only their scoped workspace attempt; run allowlisted tests; produce evidence artifacts | Accept their own work, touch the control plane or the premium credentials, egress beyond the envelope, escalate privileges |
 | **Supervisor** (deterministic code, no model) | — | Routing, claims, budgets, scheduler, verifier invocation, state writes | The ONLY writer of audited task state; validates plans/results, runs local verifiers, enforces caps | Delegate judgment to any model; both lanes are advisory inputs |
 
 ## Why the split (measured)
@@ -21,37 +21,110 @@ audit structure's value is assurance and the verification-debt curve, not raw
 capability. The economically rational split is therefore: spend premium tokens
 on the *small, high-leverage* text stages (understanding a messy objective,
 decomposing it, adversarially reviewing the result) and spend cheap GLM tokens
-on the *long, mechanical* middle (implementation, evidence assembly, retries),
-where per-step capability matters less than total coverage.
+on the *long, mechanical* middle (implementation, evidence assembly, retries).
+
+What live running added (2026-11-29, `docs/coding-plan-login.md`): a headless
+GLM session always runs at the model's **highest** effort and no role file can
+lower it, so GLM planning calls are both slower and dearer than they look
+(55 s to 400 s and 12 to 59 PEC for one intake expansion). On the premium lane
+the effort *is* a setting. That tilts the planner role further toward premium.
+
+## Using OpenAI credits for the brain (GPT‑6.2 Sol at xhigh)
+
+**What each role becomes.**
+
+- **Planner → OpenAI: a clean fit.** The intake expansion is text in, JSON out,
+  with no tools — exactly what the premium lane is. One call per run (plus at
+  most one repair), a few thousand tokens in.
+- **Adjudicator → OpenAI: reviews the report, not the workspace — for now.** The
+  premium lane is tool-less by design. A GLM adjudicator opens the workspace and
+  checks it; an OpenAI one sees only the contract, the executor's report and the
+  task state. Its verdict is a rigorous reading of the executor's say-so. Until
+  the supervisor puts the workspace evidence (diff, changed files) into the
+  packet, leave `auditor: false`.
+- **Executor stays on GLM.** It is the role that acts, and the coding plan is
+  reached only through the ZCode CLI.
+
+**Cost.** Premium calls are not in the PEC ledger (GLM rates do not describe
+them). Every call is a `MODEL_CALL` event with `lane: "premium"` and OpenAI's
+own input/output token counts in `runs/<run_id>/state/events.jsonl`; dollars are
+on OpenAI's usage page. Two settings bound each call: `max_output_tokens`
+(reasoning tokens count against it — 4096 is too small for xhigh planning;
+32000 leaves room) and `timeout_s`.
+
+**Setup (four steps; the key never enters the repo or a chat).**
+
+1. *Give the harness the key.* Either the environment variable
+   `HORIZON_PREMIUM_API_KEY` on the service process, or — simpler in a
+   container — a private file:
+
+   ```bash
+   umask 077; mkdir -p secrets; cat > secrets/openai.key   # paste the key, press Enter, Ctrl-D
+   chmod 600 secrets/openai.key                            # secrets/ is gitignored
+   ```
+
+2. *Turn the lane on* in `config/horizon.local.json` (the gitignored deployment
+   override):
+
+   ```jsonc
+   "models": { "premium": {
+     "enabled": true,
+     "api_style": "openai-chat",
+     "base_url": "https://api.openai.com/v1",
+     "model": "gpt-6.2-sol",
+     "reasoning_effort": "xhigh",
+     "api_key_env": "HORIZON_PREMIUM_API_KEY",
+     "api_key_file": "secrets/openai.key",
+     "max_output_tokens": 32000,
+     "timeout_s": 600,
+     "roles": { "planner": true, "auditor": false } } }
+   ```
+
+3. *Prove it before a run needs it:*
+
+   ```bash
+   npx tsx src/orchestrator/cli.ts preflight
+   # PROBE planner (premium): authenticated — ran gpt-6.2-sol (requested gpt-6.2-sol); answered "OK" in 1834ms (tokens in 21, out 413)
+   ```
+
+   This is also where a wrong model id or an effort value OpenAI does not
+   accept for that model shows up, as `HTTP 400` — change `reasoning_effort`
+   accordingly. With `probe_on_boot` the same probe runs at every restart.
+
+4. *Restart `serve`.* The banner names the lane:
+
+   ```
+   PREMIUM: planner on gpt-6.2-sol at xhigh effort via https://api.openai.com/v1 — spends on that provider; every call is logged in MODEL_CALL (lane=premium) and never priced in the GLM ledger.
+   ```
+
+**If OpenAI is unavailable** (key, quota, network, timeout) the premium auditor
+is replaced by the GLM adjudicator for that probe and the `AUDIT_REPORT` event
+carries `degraded: true` with the auditor that ran; a premium planner that fails
+at intake leaves the run on the provisional brief (`INTAKE_DEGRADED`, with the
+reason). Neither is a silent success.
+
+`reasoning_effort` is sent as OpenAI chat-completions `reasoning_effort`, and
+the token cap as `max_completion_tokens`; the Anthropic style ignores
+`reasoning_effort` (its thinking is a token budget).
 
 ## Budgets and off-peak
 
-- **Separate caps per lane**: OpenAI spend in its own currency/tokens; GLM in its
-  provider units/windows. Never mix a discount assumption into a hard cap —
-  verified discounts inform *scheduling preference* only.
-- **Off-peak**: deferrable executor/audit work queues for verified off-peak
-  windows (Asia/Singapore 14:00–18:00 weekday peak in the seed calendar);
-  premium planning happens once at intake and replans only on refuted verdicts —
-  it is `critical`/`cheap` class and never deferred.
-- The premium lane is **opt-in**: `models.premium.enabled=true` plus
-  `HORIZON_PREMIUM_API_KEY` in the environment. Missing key ⇒ the lane fails
-  closed as a classified episode error (never a silent fallback to another
-  provider, never a crash).
-
-## Fallback rules
-
-- Premium planner unavailable at intake → deterministic provisional contract +
-  `INTAKE_DEGRADED` (already implemented); run proceeds on GLM.
-- Premium auditor unavailable at review → fallback auditor (same model, fresh
-  session) with a `degraded: true` note in the audit event; the verdict header
-  still applies, and the final report flags the degraded assurance level.
-- GLM/ZCode unavailable → probes park; the run waits or reroutes per §3.4; never
-  falls back to an unsupported endpoint.
+- **Separate caps per lane**: premium spend in its provider's tokens; GLM in the
+  plan's credits. Never mix a discount assumption into a hard cap — verified
+  discounts inform *scheduling preference* only.
+- **Off-peak on the BigModel plan**: calls cost 50% of the base credits outside
+  Mon–Fri 14:00–18:00 (UTC+8), the window the calendar already encodes.
+  Deferrable executor work queues for it; planning happens once at intake and is
+  `critical`/`cheap` class, never deferred. A plan's time ceiling (HTTP 429,
+  code 1308) parks the run until the reset the provider names.
+- The premium lane is **opt-in**: `models.premium.enabled=true` plus a key (env
+  or file). A missing key fails closed as a classified episode error — never a
+  silent fallback to another provider, never a crash.
 
 ## Config
 
 ```jsonc
-// config/horizon.config.json
+// config/horizon.config.json (defaults) — deployment values go in the gitignored config/horizon.local.json
 "models": {
   "mode": "mock",              // or "zcode-live"
   "premium": {
@@ -60,16 +133,18 @@ where per-step capability matters less than total coverage.
     "base_url": "https://api.openai.com/v1",
     "model": "",               // operator pins the exact model id
     "api_key_env": "HORIZON_PREMIUM_API_KEY",
-    "max_output_tokens": 4096,
+    "api_key_file": "",        // or a private file, e.g. secrets/openai.key
+    "reasoning_effort": null,  // openai-chat only, e.g. "xhigh"
+    "max_output_tokens": 4096, // includes reasoning tokens
     "timeout_s": 240,
     "max_packet_chars": 60000,
     "roles": { "planner": true, "auditor": true }
   },
-  "zcode_live": { "bin": "zcode", "provider_config_file": "", "credentials_file": "", "credential_secret_file": "", "data_base_root": "" }
-  // credentials_file + credential_secret_file point at the store written by `zcode login`
-  // (docs/coding-plan-login.md); deployment values belong in the gitignored config/horizon.local.json
+  "zcode_live": { /* see docs/coding-plan-login.md */ }
 }
 ```
 
 `tests/premium-adapter.test.ts` proves: packet transmission, both API styles,
-usage mapping, key-env fail-closed, HTTP-error classification, packet clipping.
+usage mapping, key from env or file (env wins) and fail-closed without either,
+HTTP-error classification, packet clipping, `reasoning_effort` +
+`max_completion_tokens`.

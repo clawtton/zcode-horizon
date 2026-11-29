@@ -23,12 +23,22 @@ export interface CallUsage {
 }
 
 export function multipliersFor(calendar: RateCalendar, model: string): ModelMultipliers {
-  const seeded = calendar.credits_plan.models[model];
+  const seeded = calendar.credits_plan.models[normalizeModelKey(calendar, model)];
   if (seeded) return { m_in: seeded.m_in, m_cached: seeded.m_cached, m_out: seeded.m_out };
   // Unknown model: 1.5× GLM-5.4 per token is the documented secondary ratio
   // (goal §5); fall back to a conservative 2× the primary entry.
   const primary = Object.values(calendar.credits_plan.models)[0];
-  return { m_in: (primary?.m_in ?? 4.6) * 2, m_cached: (primary?.m_cached ?? 1.1) * 2, m_out: (primary?.m_out ?? 18.4) * 2 };
+  return { m_in: (primary?.m_in ?? 4.6) * 2, m_cached: (primary?.m_cached ?? 1.1) * 2, m_out: (primary?.m_out ?? 16) * 2 };
+}
+
+/** The calendar is keyed in one case; the CLI reports model ids in another
+ * (`GLM-5.4` in the stream, `glm-5.4` here). Exact match first, then a
+ * case-insensitive one, so a call is never priced as "unknown" for its casing. */
+export function normalizeModelKey(calendar: RateCalendar, model: string): string {
+  const table = calendar.credits_plan.models;
+  if (Object.hasOwn(table, model)) return model;
+  const lower = model.trim().toLowerCase();
+  return Object.keys(table).find((key) => key.toLowerCase() === lower) ?? model;
 }
 
 /** Credits at the standard rate (no time multiplier). */
@@ -41,7 +51,8 @@ export function peakMultiplier(calendar: RateCalendar, model: string): number {
   const gen = calendar.plan_generation;
   if (gen === "credits") return calendar.credits_plan.peak_multiplier;
   const table = gen === "legacy_v2" ? calendar.legacy_v2_plan.models : gen === "team" ? calendar.team_plan.models : gen === "legacy_v1" ? calendar.legacy_v1_plan.models : undefined;
-  if (table && table[model]) return table[model]!.peak;
+  const key = normalizeModelKey(calendar, model);
+  if (table && table[key]) return table[key]!.peak;
   return calendar.credits_plan.peak_multiplier;
 }
 
@@ -50,7 +61,8 @@ export function timeMultiplierAt(calendar: RateCalendar, model: string, at: Date
   const peak = isPeakAt(sgtParts(at), calendar);
   if (gen === "credits") return peak ? calendar.credits_plan.peak_multiplier : calendar.credits_plan.offpeak_multiplier;
   const table = gen === "legacy_v2" ? calendar.legacy_v2_plan.models : gen === "team" ? calendar.team_plan.models : gen === "legacy_v1" ? calendar.legacy_v1_plan.models : undefined;
-  if (table && table[model]) return peak ? table[model]!.peak : table[model]!.offpeak;
+  const key = normalizeModelKey(calendar, model);
+  if (table && table[key]) return peak ? table[key]!.peak : table[key]!.offpeak;
   return peak ? calendar.credits_plan.peak_multiplier : calendar.credits_plan.offpeak_multiplier;
 }
 

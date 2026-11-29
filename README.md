@@ -17,7 +17,7 @@ status reply any time, and a `final-report.md` answered only from audited eviden
   a vendored upstream subset serves as a byte-equal differential-test oracle
   (see [`NOTICE`](./NOTICE) and [`vendor/lh-harness/UPSTREAM.md`](./vendor/lh-harness/UPSTREAM.md)).
 - All gates except live mode run **offline on a mock adapter** — zero model spend.
-- Status: 171 unit/integration tests + 10 Playwright e2e, typecheck strict, all green.
+- Status: 202 unit/integration tests + 10 Playwright e2e, typecheck strict, all green.
 
 ---
 
@@ -54,8 +54,9 @@ networking gotchas, the instruction template, and the two-side E2E verification)
 ## Implementation status (honest)
 
 - **Works offline, tested**: MEA loop on the mock adapter, signed API, CLI, Rakazo bridge, event/control/claims/checkpoint machinery, premium planner/reviewer lane (any OpenAI/Anthropic-compatible API — see [`docs/two-lane-design.md`](./docs/two-lane-design.md)).
-- **Wired, not live-verified**: live mode (`models.mode="zcode-live"`) runs real ZCode episodes with the budget governor and off-peak deferral in the run loop — tested against a stand-in CLI only. The credential path (coding-plan login store → isolated sessions, static preflight, `horizon preflight` authenticated probe — see [`docs/coding-plan-login.md`](./docs/coding-plan-login.md)) is implemented and tested offline, and the two defects that left the first deployment quietly unable to run (an empty API key copied from the desktop config; a half-installed CLI) are fixed and now refused at startup. **No episode has yet completed against a real model**; until one has, treat every live claim as unverified.
-- **Not implemented**: reaching the coding plan's ticketed off-peak ("idle") lane from the harness — `offpeak_defer` is a clock window, not that lane ([what off-peak really is](./docs/coding-plan-login.md#what-off-peak-is-on-a-coding-plan--and-what-it-is-not)).
+- **Verified live on 2026-11-29** (BigModel coding plan, GLM‑5.4 executor / GLM‑5.3 adjudicator, via the Rakazo bot): a run went chat → bot → harness → planner → executor → adjudicator → verdict → clean stop, with every model call priced in the ledger from the model that actually ran. The intake expansion ran tool-less in 55 s on the first try. Setup and the real CLI's behaviours are in [`docs/coding-plan-login.md`](./docs/coding-plan-login.md).
+- **Live, with known limits**: a headless GLM session always runs at the model's highest effort and can only run the first model listed for its provider (the harness pins the catalog and writes per-role copies); an OpenAI premium **planner** works, but the premium lane is tool-less, so a premium **auditor** reviews the executor's report rather than the workspace ([two-lane design](./docs/two-lane-design.md)); of three live audits one was clean, one was refused by the read-only guard (git touching its own index — now prevented) and one ended with an empty answer (now an error) — **not yet re-run**.
+- **Not implemented**: reaching the coding plan's ticketed off-peak ("idle") lane from the harness. Ordinary calls already bill at 50% off peak on that plan, which is what `offpeak_defer` uses.
 - **Partial**: async durable dispatch (intake probes dispatch async; stop fences in-flight rounds; full crash-recovery worker pending), startup resume.
 - The published case study was **manually orchestrated** (subagent tool, not the shipped runtime); see the paper's Errata.
 
@@ -111,7 +112,7 @@ Key invariants (each has a test):
 | Rakazo bridge | `rakazo-bot/` | Python stdlib client + TS client, approval policy, bot routine docs |
 | Learning | `src/learning/` | sim-store, dreamer compaction (audit reports only), playbooks (3 SUPPORTED promote / 2 REFUTED demote) |
 | Vendored oracle | `vendor/lh-harness/` | upstream subset @ `6340303`, byte-verified; `tests/parity/` asserts TS ≡ Python JSON |
-| Tests | `tests/` | 171 vitest + 10 Playwright e2e + parity + 12 guard mutation tests |
+| Tests | `tests/` | 202 vitest + 10 Playwright e2e + parity + 12 guard mutation tests |
 
 ## Configuration
 
@@ -161,7 +162,7 @@ the systemd credential store — **never in the repo**.
 Reproduce any time, offline:
 
 ```bash
-npm run typecheck && npm test        # gates 1–2 (171 tests, 0 skipped)
+npm run typecheck && npm test        # gates 1–2 (202 tests, 0 skipped)
 npx tsx src/orchestrator/cli.ts dry-run                                # gate 4: 22 sections
 npx tsx src/orchestrator/cli.ts simulate --hours 10 --start "Mon 10:00 Asia/Singapore"
 npx tsx src/orchestrator/cli.ts simulate --hours 168 --fast            # gate 5b: weekly pacing + calendar drift

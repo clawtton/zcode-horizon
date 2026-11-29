@@ -253,7 +253,7 @@ export class Simulation {
   /** Probe usage scaled so its PEC matches the class estimate. */
   private usageFor(probe: SimProbe): CallUsage {
     const base: CallUsage = { model: "glm-5.4", input_tokens: 100_000, cached_tokens: 50_000, output_tokens: 20_000 };
-    const basePec = (base.input_tokens * 4.6 + base.cached_tokens * 1.1 + base.output_tokens * 18.4) / 10_000;
+    const basePec = standardCredits(base, multipliersFor(this.calendar, base.model));
     const targetPec = probe.probe_class === "critical" ? 8 : probe.probe_class === "cheap" ? 2 : probe.probe_class === "standard" ? 14 : 6;
     const scale = targetPec / basePec;
     return {

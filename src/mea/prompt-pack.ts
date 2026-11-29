@@ -30,7 +30,9 @@ export function assemblePrompt(
   sections: PromptSection[],
 ): AssembledPrompt {
   const header = roleHeader(fields);
-  const out: string[] = [header];
+  // The plan's China endpoint answers in Chinese about as readily as in English
+  // (a brief came back with Chinese probe titles and success signals, 2026-11-29).
+  const out: string[] = [header, "Respond in English. Keep identifiers, paths, commands and quoted wording exactly as they are."];
   const report: AssembledPrompt["sections"] = [];
   let total = header.length;
   for (const section of sections) {

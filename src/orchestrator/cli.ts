@@ -11,9 +11,10 @@ import { loadConfig, type Config } from "../config.ts";
 import { MockAdapter } from "../models/mock.ts";
 import { RunService } from "../api/runs.ts";
 import { createServer } from "./server.ts";
-import { runtimeFlags, selectRuntime, type RuntimeSelection } from "./live.ts";
+import { catalogReport, refreshCatalog, runtimeFlags, selectRuntime, type RuntimeSelection } from "./live.ts";
+import { classifyProviderFailure } from "../models/failure-classify.ts";
 import { ledgerFile, readLedgerEntries } from "../budget/ledger-file.ts";
-import { nextWindowBoundary, peakStatusNow } from "../budget/window.ts";
+import { nextWindowBoundary, peakStatusNow, sgtParts } from "../budget/window.ts";
 
 interface CliArgs {
   command: string;
@@ -60,6 +61,7 @@ function usage(): string {
     "  horizon stop-all",
     "  horizon budget",
     "  horizon preflight               # live mode: binary, provider config, credentials, + one authenticated call",
+    "  horizon catalog [--refresh]     # the pinned model catalog; --refresh fetches the current one (one small call)",
     "",
     "Execution mode is a config switch, not a flag: config/horizon.config.json → models.mode.",
     '  "mock" (default)      offline gates on the mock adapter: zero model spend (goal §15).',
@@ -186,6 +188,15 @@ export function main(argv: string[]): number {
       );
       return -1; // exit decided asynchronously
     }
+    case "catalog": {
+      void catalogCommand(args, cfg)
+        .then((code) => process.exit(code))
+        .catch((err: unknown) => {
+          console.error(err instanceof Error ? err.message : String(err));
+          process.exit(1);
+        });
+      return -1; // exit decided asynchronously
+    }
     case "help":
     default:
       console.log(usage());
@@ -205,25 +216,60 @@ async function selectOrExit(args: CliArgs, cfg: Config): Promise<RuntimeSelectio
 
 /** One authenticated call per provider file. Returns true only when the probe
  * ran and failed. `zcode --version` and the static checks prove the binary and
- * the files, not that a session can reach a model. */
-async function runAuthProbe(runtime: RuntimeSelection, log: (line: string) => void): Promise<boolean> {
+ * the files, not that a session can reach a model AS the requested model — the
+ * CLI substitutes silently, so the stream's model is what counts. */
+export async function runAuthProbe(runtime: RuntimeSelection, log: (line: string) => void): Promise<boolean> {
   let failed = false;
   for (const probe of await runtime.authProbe!()) {
     const { result } = probe;
     const passed = result.status === "done" && !result.error;
-    if (!passed) failed = true;
-    const usage = result.metadata["usage"] as { input_tokens?: number; output_tokens?: number } | undefined;
+    // A plan whose allowance is used up is not a broken credential: episodes park
+    // until the provider's reset, which the governor tracks by itself. Anything
+    // else that fails here refuses to run.
+    const failure = passed
+      ? null
+      : classifyProviderFailure({
+          status: result.status,
+          error: result.error,
+          actions_log: result.actions_log,
+          exit_code: typeof result.metadata["exit_code"] === "number" ? (result.metadata["exit_code"] as number) : undefined,
+        });
+    const parked = failure?.kind === "quota";
+    if (!passed && !parked) failed = true;
+    const usage = result.metadata["usage"] as { input_tokens?: number; output_tokens?: number; cached_tokens?: number } | undefined;
+    const ran = String(result.metadata["model"] ?? "an unreported model");
+    const requested = String(result.metadata["requested_model"] ?? result.metadata["model"] ?? "unspecified");
     const answer = JSON.stringify(String(result.metadata["report"] ?? "").trim().slice(0, 40));
+    const resetAt = failure?.reset_at ? Date.parse(failure.reset_at) : Number.NaN;
     log(
-      passed
-        ? `PROBE ${probe.label}: authenticated — ${String(result.metadata["model"])} answered ${answer} in ${result.duration_ms}ms` +
-            (usage ? ` (tokens in ${usage.input_tokens ?? 0}, out ${usage.output_tokens ?? 0})` : "")
+      parked
+        ? `PROBE ${probe.label}: plan quota exhausted — episodes park until the provider's reset` +
+            (Number.isFinite(resetAt) ? ` at ${sgtParts(new Date(resetAt)).iso_sgt} Asia/Singapore` : "") +
+            ` (${failure?.message ?? ""})`
+        : passed
+        ? `PROBE ${probe.label}: authenticated — ran ${ran} (requested ${requested}); answered ${answer} in ${result.duration_ms}ms` +
+            (usage ? ` (tokens in ${usage.input_tokens ?? 0}, cached ${usage.cached_tokens ?? 0}, out ${usage.output_tokens ?? 0})` : "")
         : `PROBE ${probe.label}: FAILED — ${result.error ?? result.status}` +
+            `\n  requested ${requested}; the stream reports ${ran}` +
             `\n  provider file: ${probe.providerFile}\n  stderr: ${String(result.metadata["stderr_tail"] ?? "").trim().slice(-600)}`,
     );
   }
-  if (failed) log("PREFLIGHT: FAILED — these credentials cannot reach a model; refusing to run as live.");
+  if (failed) log("PREFLIGHT: FAILED — these credentials cannot run the requested models; refusing to run as live.");
   return failed;
+}
+
+/** `horizon catalog [--refresh]`: the pinned catalog and whether each role's model resolves to itself. */
+async function catalogCommand(args: CliArgs, cfg: Config): Promise<number> {
+  if (args.flags["refresh"] === "true") {
+    const refreshed = await refreshCatalog(cfg, runtimeFlags(args.flags));
+    console.log(
+      `CATALOG: refreshed — revision ${refreshed.from ?? "none"} → ${refreshed.to ?? "?"}; pinned at ${refreshed.path} ` +
+        `(trigger call ${refreshed.call.status}${refreshed.call.error ? `: ${refreshed.call.error}` : ""}).`,
+    );
+  }
+  const report = catalogReport(cfg, runtimeFlags(args.flags));
+  for (const line of report.lines) console.log(line);
+  return report.ok ? 0 : 1;
 }
 
 /** `horizon preflight`: the static checks plus the authenticated call. */

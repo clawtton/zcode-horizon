@@ -69,7 +69,7 @@ mkdir -p secrets && node -e "
 #   "allowed_senders": ["long-zcoder-bot", "josh"]
 
 # verify the install (offline, zero model spend — everything runs on the mock adapter)
-npm run typecheck && npm test                                    # 171 tests + 10 playwright e2e*
+npm run typecheck && npm test                                    # 202 tests + 10 playwright e2e*
 npx tsx src/orchestrator/cli.ts dry-run                          # gate 4: 22 sections
 npx tsx src/orchestrator/cli.ts simulate --hours 10 --start "Mon 10:00 Asia/Singapore"
 npx playwright test                                              # *e2e suite
@@ -141,6 +141,18 @@ login procedure and what off-peak really is on a coding plan:
    proves only the binary.
 4. `models.zcode_live.executor_mode` / `adjudicator_mode` default to `yolo` / `plan`; without
    a premium planner the GLM planner runs in `plan` mode, so it can never mutate the workspace.
+5. **A pinned model catalog** (`horizon catalog --refresh` → `models.zcode_live.builtin_provider_config_file`).
+   A headless session runs only the FIRST model listed for its provider; the harness writes each
+   role that wants another model its own copy with that model first, and fails an episode whose
+   stream shows a different model than the one requested. Never select the off-peak provider —
+   a `-p` session silently runs the ordinary plan's first model on ordinary quota instead.
+6. **What the real CLI does** (`docs/coding-plan-login.md`): effort is always the model's highest
+   (`reasoning_level` is on every ledger entry); a session with tools explores for minutes and may
+   spawn subagents, so each role gets only the tools its job needs (planner: none); a plan ceiling
+   is HTTP 429 code 1308 and parks the run until the reset it names; the store has no refresh token.
+7. **For the premium lane** (`docs/two-lane-design.md`): a key in `HORIZON_PREMIUM_API_KEY` or a
+   private `api_key_file`. `horizon preflight` makes one small call per role so a wrong key, model
+   id or `reasoning_effort` shows up before a run depends on it.
 
 Keep deployment settings in the gitignored **`config/horizon.local.json`** (deep-merged over
 the tracked config) so the shipped file stays at `mode: "mock"` — a fresh clone never spends,
@@ -158,12 +170,15 @@ and test sandboxes, which copy only shipped files, never see your live mode or h
 ```
 
 ```bash
-npx tsx src/orchestrator/cli.ts preflight      # static checks + one authenticated call per role file
+npx tsx src/orchestrator/cli.ts catalog --refresh  # fetch and pin the model catalog (after a CLI upgrade too)
+npx tsx src/orchestrator/cli.ts preflight          # static checks + one authenticated call per role file and premium role
 npx tsx src/orchestrator/cli.ts serve --port 8790 --host 0.0.0.0
-# ADAPTER: live — zcode <version> (<bin>); executor yolo on <model>, adjudicator plan on <model>, planner plan on <model>.
+# ADAPTER: live — zcode <version> (<bin>); executor yolo on <model>, adjudicator plan on <model>, planner plan on <model> | premium.
 # AUTH: coding-plan login — account:bigmodel-individual-coding-plan/<model>, store <credentials_file>.
+# CATALOG: revision <n> pinned — <file>; sessions resolve their model against it.
+# TOOLS: executor keeps its tools minus …; adjudicator minus …; planner gets none (the expansion needs none).
 # BUDGET: governor on — per-run cap 5000 PEC (envelope budget_cap_pec); ledger persisted to autonomy/usage-ledger.jsonl.
-# OFF-PEAK: deferral on — off-peak now (off-peak); peak_idle_policy=allow_standard.
+# OFF-PEAK: deferral on — <peak|off-peak> now; peak_idle_policy=allow_standard.
 npx tsx src/orchestrator/cli.ts budget      # ledger totals, caps, current window, config mode
 ```
 

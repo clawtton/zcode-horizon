@@ -9,7 +9,7 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash } from "node:crypto";
-import { makeTestConfig, loadConfig, type Config } from "../config.ts";
+import { makeTestConfig, loadConfig, type Config, type RateCalendar } from "../config.ts";
 import { MockAdapter, type MockStep } from "../models/mock.ts";
 import { RunService } from "../api/runs.ts";
 import { BudgetGovernor, YieldLedger, nextAntiIdleRung } from "../budget/governor.ts";
@@ -28,6 +28,18 @@ import { loadTaskStateFile } from "../mea/task-state.ts";
 const execFileAsync = promisify(execFile);
 const PROJECT_ROOT = path.resolve(import.meta.dirname, "..", "..");
 const GLM54: CallUsage = { model: "glm-5.4", input_tokens: 100_000, cached_tokens: 50_000, output_tokens: 20_000 };
+
+/** A GLM-5.4-shaped call sized to a target PEC, so a walk through the budget
+ * states depends on the spend, not on the coefficients du jour. */
+function callOfPec(calendar: RateCalendar, targetPec: number): CallUsage {
+  const scale = targetPec / peakEquivalentCredits(GLM54, calendar);
+  return {
+    model: GLM54.model,
+    input_tokens: Math.round(GLM54.input_tokens * scale),
+    cached_tokens: Math.round(GLM54.cached_tokens * scale),
+    output_tokens: Math.round(GLM54.output_tokens * scale),
+  };
+}
 
 async function sandboxRoot(): Promise<{ root: string; cfg: Config }> {
   const root = await fsp.mkdtemp(path.join(os.tmpdir(), "horizon-dryrun-"));
@@ -170,14 +182,17 @@ export async function dryRun(): Promise<number> {
   const reset5h = new Date(t0.getTime() + 5 * 3_600_000);
   const states: string[] = [];
   states.push(gov.snapshot(t0, reset5h).state); // AMPLE
-  gov.recordCall("dry", "glm-5.4", "executor", GLM54, new Date(t0.getTime() - 1 * 60_000));
+  // 90 PEC leaves ~90 of the 180 effective cap, burned at ~10/min: the cap is reached before the 10-minute reset.
+  const tight = callOfPec(calendar, 90);
+  gov.recordCall("dry", "glm-5.4", "executor", tight, new Date(t0.getTime() - 1 * 60_000));
   states.push(gov.snapshot(t0, new Date(t0.getTime() + 10 * 60_000)).state); // TIGHT (exhaustion inside the reset)
   const govCritical = new BudgetGovernor(cfg.horizon, calendar, { capPec: 200 });
   govCritical.markReading({ window: "5h", unit: 3, limit_type: "CREDIT_LIMIT", remaining: 100, used: null, total: 200, reset_at: null, source: "quota_endpoint", confidence: "medium" });
-  govCritical.recordCall("dry", "glm-5.4", "executor", GLM54, new Date(t0.getTime() - 10 * 60_000));
+  // 85 PEC of a 90 effective cap: minutes from the cap, but not past it.
+  govCritical.recordCall("dry", "glm-5.4", "executor", callOfPec(calendar, 85), new Date(t0.getTime() - 10 * 60_000));
   states.push(govCritical.snapshot(t0, new Date(t0.getTime() + 10 * 60_000)).state); // CRITICAL
-  gov.recordCall("dry", "glm-5.4", "executor", GLM54, new Date(t0.getTime() - 1 * 60_000));
-  gov.recordCall("dry", "glm-5.4", "executor", GLM54, new Date(t0.getTime()));
+  gov.recordCall("dry", "glm-5.4", "executor", tight, new Date(t0.getTime() - 1 * 60_000));
+  gov.recordCall("dry", "glm-5.4", "executor", tight, new Date(t0.getTime()));
   states.push(gov.snapshot(t0, new Date(t0.getTime() + 3_600_000)).state); // EXHAUSTED
   expect("walked AMPLE→TIGHT→CRITICAL→EXHAUSTED", JSON.stringify(states) === JSON.stringify(["AMPLE", "TIGHT", "CRITICAL", "EXHAUSTED"]));
   line(`states: ${states.join(" → ")}`);

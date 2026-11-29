@@ -25,13 +25,14 @@ async function makeRoot(): Promise<string> {
   for (const dir of ["config", "autonomy", "secrets"]) {
     fs.mkdirSync(path.join(root, dir), { recursive: true });
   }
-  // Shipped files only: the gitignored deployment override (src/config.ts
-  // LOCAL_CONFIG_FILE) must never put a developer's live mode or host paths
-  // into this sandbox. This spec does not import src/, so the name is spelled out.
-  const LOCAL_CONFIG_FILE = "horizon.local.json";
+  // Shipped files only: a deployment's runtime files — the gitignored override
+  // (src/config.ts LOCAL_CONFIG_FILE) and the live usage ledger — must never put a
+  // developer's live mode, host paths or real spend into this sandbox. This spec
+  // does not import src/, so the names are spelled out (tests/helpers.ts NOT_SHIPPED).
+  const NOT_SHIPPED = new Set(["horizon.local.json", "usage-ledger.jsonl"]);
   const copy = (from: string, to: string): void => {
     for (const entry of fs.readdirSync(from, { withFileTypes: true })) {
-      if (entry.name === LOCAL_CONFIG_FILE) continue;
+      if (NOT_SHIPPED.has(entry.name)) continue;
       const s = path.join(from, entry.name);
       const d = path.join(to, entry.name);
       if (entry.isDirectory()) copy(s, d);

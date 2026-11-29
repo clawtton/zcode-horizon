@@ -6,7 +6,6 @@ import fsp from "node:fs/promises";
 import fs from "node:fs";
 import path from "node:path";
 import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import { createHash } from "node:crypto";
 import type { Config } from "../config.ts";
 import { EventLog } from "../orchestrator/event-log.ts";
@@ -24,12 +23,11 @@ import type { Contract } from "../mea/types.ts";
 import { writeAtomic } from "../mea/types.ts";
 import { makeAutonomyLogger } from "../orchestrator/run-context.ts";
 import { guardEnabled } from "../config.ts";
-import { nextWindowBoundary, peakStatusNow } from "../budget/window.ts";
+import { nextWindowBoundary, peakStatusNow, sgtParts } from "../budget/window.ts";
 import { BudgetGovernor } from "../budget/governor.ts";
 import { OffpeakScheduler, type ProbeClass } from "../budget/offpeak-scheduler.ts";
 import { readLedgerEntries } from "../budget/ledger-file.ts";
 
-const execFileAsync = promisify(execFile);
 
 export class IntakeRejectedError extends Error {}
 
@@ -54,7 +52,14 @@ interface RunState {
   knowledge: KnowledgeStore;
   frontier: FrontierStore;
   contract: Contract | null;
+  /** Resolves when the fresh workspace's own git repository exists (immediately for an anchor). */
+  workspaceReady: Promise<void>;
   expansionDone: Promise<{ degraded: boolean }>;
+  /** True once the planner phase of the intake has ended, however it ended. NOT the
+   * same as `expansionDone`: that promise also covers dispatching the first probes,
+   * which runs whole executor and auditor episodes. */
+  intakeSettled: boolean;
+  expansionStartedAt: number;
   stopRequested: boolean;
   paused: boolean;
   stopping: boolean;
@@ -134,7 +139,7 @@ export class RunService {
     if (!runDir) throw new IntakeRejectedError(`invalid run id/path: ${runId}`);
     this.ensureRunTree(runDir);
 
-    const workspace = this.resolveWorkspace(input.text, runDir);
+    const { workspace, workspaceReady } = this.resolveWorkspace(input.text, runDir);
     const brief = makeProvisionalBrief({
       runId,
       text: input.text,
@@ -156,7 +161,10 @@ export class RunService {
       knowledge: new KnowledgeStore(runDir, runId),
       frontier: new FrontierStore(runDir, runId),
       contract: null,
+      workspaceReady,
       expansionDone: Promise.resolve({ degraded: false }),
+      intakeSettled: false,
+      expansionStartedAt: Date.now(),
       stopRequested: false,
       paused: false,
       stopping: false,
@@ -221,20 +229,20 @@ export class RunService {
 
   /** Where the work happens (goal §0): named repo inside path_scopes is the
    * anchor; otherwise a fresh git repo under the run. */
-  private resolveWorkspace(text: string, runDir: string): string {
+  private resolveWorkspace(text: string, runDir: string): { workspace: string; workspaceReady: Promise<void> } {
     const anchor = this.findAnchorPath(text);
-    if (anchor) return anchor;
+    if (anchor) return { workspace: anchor, workspaceReady: Promise.resolve() };
     const workspace = path.join(runDir, "workspace");
     fs.mkdirSync(workspace, { recursive: true });
-    execFileAsync("git", ["init", "-q"], { cwd: workspace }).catch(() => {});
-    fs.writeFileSync(path.join(workspace, "PROBE.md"), `# Run workspace\n\nCreated by zcode-horizon intake.\n`);
-    execFileAsync("git", ["add", "-A"], { cwd: workspace }).catch(() => {});
-    execFileAsync(
-      "git",
-      ["-c", "user.email=horizon@localhost", "-c", "user.name=horizon", "commit", "-q", "-m", "workspace init"],
-      { cwd: workspace },
-    ).catch(() => {});
-    return workspace;
+    // The workspace's own repository is the boundary that keeps git commands in a
+    // run from reaching the harness checkout it sits under — so it must exist
+    // before the first episode runs, not "soon".
+    const workspaceReady = git(workspace, ["init", "-q"])
+      .then(() => fsp.writeFile(path.join(workspace, "PROBE.md"), `# Run workspace\n\nCreated by zcode-horizon intake.\n`))
+      .then(() => git(workspace, ["add", "-A"]))
+      .then(() => git(workspace, ["-c", "user.email=horizon@localhost", "-c", "user.name=horizon", "commit", "-q", "-m", "workspace init"]))
+      .catch(() => undefined); // no git, or no commit identity: the workspace still works, unversioned
+    return { workspace, workspaceReady };
   }
 
   // -------------------------------------------------------------------------
@@ -262,7 +270,13 @@ export class RunService {
     const governor = this.governorFor(runId);
     let output: ExpansionOutput;
     let degraded: boolean;
-    let degradedReason = "expansion failed validation after repair; provisional brief used";
+    let degradedReason = "";
+    // Why, when degraded; and what the harness re-typed to accept a planner's answer.
+    let expansionDetail: { expansion_error: string | null; normalized: string[]; planner_calls: number } = {
+      expansion_error: null,
+      normalized: [],
+      planner_calls: 0,
+    };
     const snapshot = governor?.snapshot(new Date(), null);
     if (snapshot && snapshot.state === "EXHAUSTED") {
       await state.events.append("BUDGET_EXHAUSTED", {
@@ -274,8 +288,22 @@ export class RunService {
       degraded = true;
       degradedReason = "budget EXHAUSTED at intake — no planner call was made; provisional brief used";
     } else {
+      // Every planner answer is kept, used or refused: the reason a brief was
+      // refused used to be lost with the answer that was refused.
+      const reportsDir = path.join(state.runDir, "state/reports");
+      await fsp.mkdir(reportsDir, { recursive: true });
       const expanded = await runExpansion(planner, brief, {
         repairCalls: this.cfg.horizon.intake.repair_calls,
+        budgetSeconds: this.cfg.horizon.intake.expansion_budget_s,
+        onAnswer: async (answer) => {
+          const reportRef = answer.report === null ? null : `state/reports/expansion.planner.attempt-${answer.attempt}.md`;
+          if (answer.report !== null) await fsp.writeFile(path.join(state.runDir, reportRef!), answer.report);
+          const { report, ...rest } = answer;
+          await fsp.appendFile(
+            path.join(reportsDir, "expansion.planner.jsonl"),
+            JSON.stringify({ ...rest, report_chars: report?.length ?? 0, report_ref: reportRef }) + "\n",
+          );
+        },
         onModelCall: (result, adapter) =>
           accountModelCall({
             events: state.events,
@@ -292,7 +320,10 @@ export class RunService {
       });
       output = expanded.output;
       degraded = expanded.degraded;
+      if (degraded) degradedReason = `expansion failed after ${expanded.repairCallsUsed + 1} planner call(s): ${expanded.lastError}; provisional brief used`;
+      expansionDetail = { expansion_error: expanded.lastError || null, normalized: expanded.normalized, planner_calls: expanded.repairCallsUsed + 1 };
     }
+    state.intakeSettled = true; // the planner phase is over; what follows is the run itself
     if (degraded) {
       await state.events.append("INTAKE_DEGRADED", { reason: degradedReason });
     }
@@ -302,7 +333,11 @@ export class RunService {
 
     await initTaskStateFile(state.runDir, runId);
     await state.taskState.initFromContract(contract);
-    await state.events.append("BRIEF_EXPANDED", { intake_model: output.intake_model, degraded });
+    await state.events.append("BRIEF_EXPANDED", {
+      intake_model: output.intake_model,
+      degraded,
+      ...expansionDetail,
+    });
     await state.events.append("CONTRACT_ISSUED", { contract_sha256: contractSha256 });
 
     // Knowledge source node anchored on the verbatim message (goal §4.2/4.4).
@@ -342,10 +377,17 @@ export class RunService {
       });
     }
 
+    // A stop during the expansion is final. The planner's answer stays on disk for
+    // the record, but the run does not start after its own RUN_STOPPED.
+    if (state.stopRequested) {
+      await this.writeHandoff(runId);
+      return { degraded };
+    }
     await state.events.append("RUN_STARTED", { workspace: brief.workspace, workspace_kind: brief.workspace_kind });
     await this.writeHandoff(runId);
     await state.events.append("CHECKPOINT", { epoch: state.events.seq });
 
+    await state.workspaceReady;
     // Dispatch the first probes (gate 3) unless stopped meanwhile.
     for (const probeId of probeIds) {
       if (state.stopRequested || state.paused) break;
@@ -459,8 +501,21 @@ export class RunService {
         return [`Unknown run ${runId}`];
       }
     }
-    await state.expansionDone;
     const now = new Date();
+    // Never wait on the intake expansion. On a live planner it runs for minutes,
+    // and a control center asking for status must get an answer now (the bot's
+    // request used to hang for the whole expansion; mock runs never showed it).
+    if (!state.intakeSettled) {
+      const budget = this.budgetSummary(runId, now);
+      const boundary = nextWindowBoundary(now, this.cfg.rateCalendar);
+      const waited = Math.round((now.getTime() - state.expansionStartedAt) / 1000);
+      return [
+        `Subgoal: ${state.brief.text}`,
+        `Last adjudicated: none yet — the planner is still expanding the objective (${waited}s so far)`,
+        `Budget: ${budget.state} (${budget.peak_or_offpeak.label})${budgetSuffix(budget)}; ${boundary.label} at ${boundary.at_sgt} Asia/Singapore`,
+        "Next: the first probes dispatch when the expansion ends; a stop is acknowledged within 30s and the run then never starts.",
+      ];
+    }
     const boundary = nextWindowBoundary(now, this.cfg.rateCalendar);
     const records = state.taskState.records;
     const budget = this.budgetSummary(runId, now);
@@ -575,6 +630,7 @@ export class RunService {
       state: snapshot.state,
       state_source: snapshot.state_source,
       note: "computed from the usage ledger (goal §6.3)",
+      ...(snapshot.quota_resets_at ? { quota_resets_at: snapshot.quota_resets_at } : {}),
       pec_spent: round2(snapshot.pec_spent),
       pec_cap: Number.isFinite(snapshot.pec_cap) ? round2(snapshot.pec_cap) : undefined,
       burn_per_minute: round2(snapshot.burn_per_minute),
@@ -800,6 +856,7 @@ interface BudgetSummary {
   pec_cap?: number;
   burn_per_minute?: number;
   peak_or_offpeak: { is_peak: boolean; label: string };
+  quota_resets_at?: string | null;
 }
 
 function round2(n: number): number {
@@ -807,10 +864,20 @@ function round2(n: number): number {
 }
 
 /** " — 12.3/5000 PEC" when spend is ledger-backed; nothing for the mock label. */
-function budgetSuffix(budget: { pec_spent?: number; pec_cap?: number }): string {
+function budgetSuffix(budget: { pec_spent?: number; pec_cap?: number; quota_resets_at?: string | null }): string {
   if (typeof budget.pec_spent !== "number") return "";
   const cap = typeof budget.pec_cap === "number" && Number.isFinite(budget.pec_cap) ? `/${round2(budget.pec_cap)}` : "";
-  return ` — ${round2(budget.pec_spent)}${cap} PEC`;
+  // The provider's own reset time for an exhausted plan allowance, in the operator's clock.
+  const reset = budget.quota_resets_at ? Date.parse(budget.quota_resets_at) : Number.NaN;
+  const until = Number.isFinite(reset) ? `; plan quota resets at ${sgtParts(new Date(reset)).iso_sgt} Asia/Singapore` : "";
+  return ` — ${round2(budget.pec_spent)}${cap} PEC${until}`;
+}
+
+/** git in `cwd`, or a rejected promise when git is absent — callers decide whether that matters. */
+function git(cwd: string, args: string[]): Promise<void> {
+  return new Promise((resolve, reject) => {
+    execFile("git", args, { cwd, timeout: 30_000 }, (err) => (err ? reject(err) : resolve()));
+  });
 }
 
 function skipped(probeId: string, note: string): ProbeOutcome {

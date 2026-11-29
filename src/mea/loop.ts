@@ -119,6 +119,7 @@ export async function dispatchProbe(ctx: RunCtx, spec: ProbeSpec): Promise<Probe
           probe_id: spec.probeId,
           pec_spent: Math.round(snapshot.pec_spent * 100) / 100,
           pec_cap: snapshot.pec_cap,
+          quota_resets_at: snapshot.quota_resets_at ?? null,
         });
         await ctx.frontier.setStatus(spec.frontierNodeId ?? spec.probeId, "parked", { dead_reason: "budget exhausted" });
         return {
@@ -220,8 +221,13 @@ export async function dispatchProbe(ctx: RunCtx, spec: ProbeSpec): Promise<Probe
       });
       const routing = failure ? routingFor(failure) : null;
       if (failure && routing === "exhausted" && ctx.governor) {
-        ctx.governor.markQuotaFailure();
-        await ctx.events.append("BUDGET_EXHAUSTED", { probe_id: spec.probeId, kind: failure.kind, message: failure.message });
+        ctx.governor.markQuotaFailure(failure.reset_at);
+        await ctx.events.append("BUDGET_EXHAUSTED", {
+          probe_id: spec.probeId,
+          kind: failure.kind,
+          message: failure.message,
+          reset_at: failure.reset_at ?? null,
+        });
       } else if (failure && routing === "escalate") {
         await ctx.autonomy(`ESCALATE provider authentication failure on probe ${spec.probeId}: ${failure.message}`);
       }
@@ -328,10 +334,26 @@ export async function dispatchProbe(ctx: RunCtx, spec: ProbeSpec): Promise<Probe
     // Premium auditor lane (docs/two-lane-design.md): a tool-less reviewer on any
     // provider — logged, but never priced with GLM rates.
     const auditorAdapter = ctx.adapters.auditor ?? ctx.adapters.secondary;
-    const auditorResult = await auditorAdapter.runEpisode(auditorPrompt.text, { cwd: ctx.workspace, env: {} }, {
+    let auditorResult = await auditorAdapter.runEpisode(auditorPrompt.text, { cwd: ctx.workspace, env: {} }, {
       max_duration_seconds: cfg.horizon.mea.adjudicator_budget_s,
     });
     await recordModelCall(ctx, spec, "auditor", auditorResult, auditorAdapter.name, !isPremiumAdapter(auditorAdapter));
+    // The documented fallback: a premium auditor that could not answer (key, quota,
+    // network, timeout) is replaced by the GLM adjudicator for this probe. The audit
+    // still happens, and the event says the assurance level dropped.
+    let auditorDegraded = false;
+    const fallbackAuditor = ctx.adapters.secondary;
+    if (isPremiumAdapter(auditorAdapter) && auditorResult.status !== "done" && fallbackAuditor && fallbackAuditor !== auditorAdapter) {
+      await ctx.autonomy(
+        `premium auditor unavailable on probe ${spec.probeId} (${auditorResult.status}: ${clipMiddle(auditorResult.error ?? "no report", 200)}); ` +
+          `auditing on ${fallbackAuditor.name}`,
+      );
+      auditorResult = await fallbackAuditor.runEpisode(auditorPrompt.text, { cwd: ctx.workspace, env: {} }, {
+        max_duration_seconds: cfg.horizon.mea.adjudicator_budget_s,
+      });
+      await recordModelCall(ctx, spec, "auditor", auditorResult, fallbackAuditor.name, true);
+      auditorDegraded = true;
+    }
 
     const postSnapshot = guardReadonly ? await snapshotWorkspace(ctx.workspace, [path.join(ctx.runDir, "state")]) : null;
     const diff = preSnapshot && postSnapshot ? workspaceSnapshotDiff(preSnapshot, postSnapshot) : null;
@@ -368,6 +390,8 @@ export async function dispatchProbe(ctx: RunCtx, spec: ProbeSpec): Promise<Probe
       integrity,
       contract_audit: contractAudit,
       header_valid: parsed.header_valid,
+      auditor: (auditorDegraded ? fallbackAuditor : auditorAdapter)!.name,
+      degraded: auditorDegraded,
     });
 
     // Read-only violation: that report cannot complete any record (goal §9.2).
@@ -510,6 +534,7 @@ export async function accountModelCall(args: {
   const inputTokens = Number(usage["input_tokens"] ?? 0);
   const outputTokens = Number(usage["output_tokens"] ?? 0);
   const cachedTokens = Number(usage["cached_tokens"] ?? 0);
+  const reasoningLevel = typeof args.result.metadata["reasoning_level"] === "string" ? (args.result.metadata["reasoning_level"] as string) : null;
   const governor = args.governor;
   // Mock run on the GLM lane: nothing was spent, so there is nothing to account.
   if (!governor && args.priced) return;
@@ -520,6 +545,8 @@ export async function accountModelCall(args: {
     output_tokens: outputTokens,
     cached_tokens: cachedTokens,
     lane: args.priced ? "glm" : "premium",
+    // Effort drives output-token cost; without it a max-effort call and a low-effort one look alike.
+    reasoning_level: reasoningLevel,
   });
   if (!governor || !args.priced) return;
   const { billed, pec, entry } = governor.recordCall(
@@ -541,6 +568,7 @@ export async function accountModelCall(args: {
     billed_credits: Math.round(billed * 10_000) / 10_000,
     pec: Math.round(pec * 10_000) / 10_000,
     time_multiplier: entry.time_multiplier,
+    reasoning_level: reasoningLevel,
   });
 }
 

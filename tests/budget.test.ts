@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import path from "node:path";
 import { loadConfig, makeTestConfig } from "../src/config.ts";
+import { parseStreamJson } from "../src/models/zcode.ts";
 import {
   billedCredits,
   multipliersFor,
@@ -22,21 +23,25 @@ const MON_PEAK = new Date("2026-11-30T06:00:00Z"); // 14:00 SGT Monday
 const MON_OFFPEAK = new Date("2026-11-30T11:00:00Z"); // 19:00 SGT Monday
 
 describe("credit model (goal §6.2)", () => {
-  it("computes credits from the documented multipliers", () => {
-    // (100000*4.6 + 50000*1.1 + 20000*18.4)/10000 = 88.3
-    expect(standardCredits(GLM54, multipliersFor(calendar, "glm-5.4"))).toBeCloseTo(88.3, 6);
+  it("computes credits from the plan's published multipliers", () => {
+    // docs.bigmodel.cn/cn/coding-plan/overview, 2026-11-24: (100000*4.6 + 50000*1.1 + 20000*16)/10000 = 83.5
+    expect(standardCredits(GLM54, multipliersFor(calendar, "glm-5.4"))).toBeCloseTo(83.5, 6);
+    // On this plan GLM-5.3 is the DEARER model, not the cheaper one the runbook assumed.
+    expect(standardCredits({ ...GLM54, model: "glm-5.3" }, multipliersFor(calendar, "glm-5.3"))).toBeCloseTo(125.5, 6);
+    // GLM-5.3-Flash at its standard rate (a 2026-11-24..12-24 promotion halves it; promotions are not hardcoded).
+    expect(standardCredits({ ...GLM54, model: "glm-5.3-flash" }, multipliersFor(calendar, "glm-5.3-flash"))).toBeCloseTo(41.8, 6);
   });
 
   it("bills at 0.5x off-peak and 1.0x peak on credit plans", () => {
-    expect(peakEquivalentCredits(GLM54, calendar)).toBeCloseTo(88.3, 6);
-    expect(billedCredits(GLM54, calendar, MON_PEAK)).toBeCloseTo(88.3, 6);
-    expect(billedCredits(GLM54, calendar, MON_OFFPEAK)).toBeCloseTo(44.15, 6);
+    expect(peakEquivalentCredits(GLM54, calendar)).toBeCloseTo(83.5, 6);
+    expect(billedCredits(GLM54, calendar, MON_PEAK)).toBeCloseTo(83.5, 6);
+    expect(billedCredits(GLM54, calendar, MON_OFFPEAK)).toBeCloseTo(41.75, 6);
   });
 
   it("applies legacy V2 multipliers (2x peak / 0.67x off-peak for GLM-5.4)", () => {
     const legacy = { ...calendar, plan_generation: "legacy_v2" as const };
-    expect(billedCredits(GLM54, legacy, MON_PEAK)).toBeCloseTo(176.6, 6);
-    expect(billedCredits(GLM54, legacy, MON_OFFPEAK)).toBeCloseTo(88.3 * 0.67, 6);
+    expect(billedCredits(GLM54, legacy, MON_PEAK)).toBeCloseTo(167, 6);
+    expect(billedCredits(GLM54, legacy, MON_OFFPEAK)).toBeCloseTo(83.5 * 0.67, 6);
   });
 
   it("ledger tags entries with source and computes PEC per call", () => {
@@ -46,9 +51,71 @@ describe("credit model (goal §6.2)", () => {
       calendar,
     );
     expect(entry.source).toBe("proxy-ledger");
-    expect(entry.pec).toBeCloseTo(88.3, 6);
-    expect(entry.billed_credits).toBeCloseTo(44.15, 6);
+    expect(entry.pec).toBeCloseTo(83.5, 6);
+    expect(entry.billed_credits).toBeCloseTo(41.75, 6);
     expect(entry.time_multiplier).toBeCloseTo(0.5, 6);
+  });
+
+  it("prices the model the CLI actually ran, whatever the casing of its id", () => {
+    // The stream reports `GLM-5.4`; the calendar is keyed `glm-5.4`. An exact-only
+    // lookup would price every real call as an unknown model at 2x.
+    expect(multipliersFor(calendar, "GLM-5.4")).toEqual(multipliersFor(calendar, "glm-5.4"));
+    expect(billedCredits({ ...GLM54, model: "GLM-5.4" }, calendar, MON_PEAK)).toBeCloseTo(83.5, 6);
+    // The per-generation tables are keyed the same way.
+    const team = { ...calendar, plan_generation: "team" as const };
+    expect(billedCredits({ ...GLM54, model: "GLM-5.3" }, team, MON_PEAK)).toBeCloseTo(125.5 * 3, 6); // GLM-5.3 peaks at 3x
+    // A model the calendar really does not know still gets the conservative fallback.
+    expect(multipliersFor(calendar, "glm-x.y").m_in).toBeCloseTo(9.2, 6);
+  });
+
+  it("prices a real coding-plan call once per token class — cached tokens are not also billed as input", () => {
+    // Observed stream (zcode 0.18.0, GLM-5.4): inputTokens INCLUDES cacheReadTokens
+    // (hitRate = 448/10593), and turn.completed is the record that carries the split.
+    const stream = [
+      '{"type":"session.updated","payload":{"messageCount":5,"providerId":"account:bigmodel-individual-coding-plan","modelId":"GLM-5.4","toolCount":22,"iteration":0}}',
+      '{"type":"turn.completed","payload":{"response":"OK","tokenCount":10658,"usage":{"source":"provider","modelRequestCount":1,"inputTokens":10593,"outputTokens":65,"totalTokens":10658,"cacheReadTokens":448,"cacheWriteTokens":0}}}',
+      '{"type":"result","sessionId":"s","response":"OK","usage":{"inputTokens":10593,"outputTokens":65,"totalTokens":10658},"eventCount":79,"projection":{"contextWindow":200000}}',
+    ].join("\n");
+    const parsed = parseStreamJson(stream);
+    expect(parsed.model).toBe("GLM-5.4");
+    expect(parsed.providerId).toBe("account:bigmodel-individual-coding-plan");
+    expect(parsed.usageSource).toBe("turn.completed");
+    // Disjoint classes: 10,593 prompt tokens of which 448 came from the cache.
+    expect(parsed.usage).toMatchObject({ input_tokens: 10145, cached_tokens: 448, output_tokens: 65, model: "GLM-5.4" });
+    const call: CallUsage = { model: parsed.model!, input_tokens: 10145, cached_tokens: 448, output_tokens: 65 };
+    // (10145*4.6 + 448*1.1 + 65*16)/10000 — not (10593*4.6 + 448*1.1 + 65*16)/10000 = 4.886
+    expect(billedCredits(call, calendar, MON_PEAK)).toBeCloseTo(4.81998, 5);
+    expect(billedCredits(call, calendar, MON_OFFPEAK)).toBeCloseTo(2.40999, 5);
+    // What the old boundary did: it handed the CLI's inclusive 100,000 to a formula that then added the
+    // cached 95,000 again. At a 95% hit rate that bills input 4.4x too high (2x on this output-heavy mix).
+    const m = multipliersFor(calendar, "GLM-5.4");
+    const inputNow = (5_000 * m.m_in + 95_000 * m.m_cached) / 10_000;
+    const inputBefore = (100_000 * m.m_in + 95_000 * m.m_cached) / 10_000;
+    expect(inputBefore / inputNow).toBeCloseTo(4.43, 2);
+  });
+});
+
+describe("a plan's time ceiling (found live, 2026-11-29)", () => {
+  it("a quota failure that names a reset lifts by itself when that instant has passed", () => {
+    const horizon = makeTestConfig(PROJECT_ROOT).horizon;
+    const gov = new BudgetGovernor(horizon, calendar, { capPec: 5000 });
+    gov.markQuotaFailure("2026-11-29T10:22:56.000Z"); // "2026-11-29 18:22:56 重置", Beijing time
+    const before = gov.snapshot(new Date("2026-11-29T10:00:00Z"), null);
+    expect(before.state).toBe("EXHAUSTED");
+    expect(before.state_source).toBe("estimate-fallback");
+    expect(before.quota_resets_at).toBe("2026-11-29T10:22:56.000Z");
+    const after = gov.snapshot(new Date("2026-11-29T10:23:00Z"), null);
+    expect(after.state).not.toBe("EXHAUSTED");
+    expect(after.quota_resets_at).toBeNull();
+  });
+
+  it("without a reset time it stays exhausted until a quota reading says otherwise", () => {
+    const horizon = makeTestConfig(PROJECT_ROOT).horizon;
+    const gov = new BudgetGovernor(horizon, calendar, { capPec: 5000 });
+    gov.markQuotaFailure();
+    expect(gov.snapshot(new Date("2027-01-01T00:00:00Z"), null).state).toBe("EXHAUSTED");
+    gov.markReading({ window: "5h", unit: 3, limit_type: "CREDIT_LIMIT", remaining: 100, used: null, total: 200, reset_at: null, source: "quota_endpoint", confidence: "medium" });
+    expect(gov.snapshot(new Date("2027-01-01T00:00:00Z"), null).state).not.toBe("EXHAUSTED");
   });
 });
 

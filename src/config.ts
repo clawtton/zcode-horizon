@@ -23,6 +23,11 @@ const HorizonConfigFile = z.object({
   intake: z.object({
     expansion_model: z.string(),
     repair_calls: z.number(),
+    /** Wall-time for ONE planner call of the intake expansion. A headless session
+     * runs at the model's highest reasoning effort, which no role file can lower:
+     * a tool-less GLM-5.4 call answered in 205s, and with tools it ran past 600s
+     * (measured 2026-11-29). Each repair call gets the same budget again. */
+    expansion_budget_s: z.number().default(600),
   }),
   amendments: z.object({
     amend_cooloff_min: z.number(),
@@ -120,7 +125,16 @@ const HorizonConfigFile = z.object({
           base_url: z.string().default("https://api.openai.com/v1"),
           model: z.string().default(""),
           api_key_env: z.string().default("HORIZON_PREMIUM_API_KEY"),
+          /** Alternative to the env var for services without a persistent
+           * environment: a private (0600), gitignored file holding the key —
+           * e.g. secrets/openai.key. The env var wins when both are set. */
+          api_key_file: z.string().default(""),
           max_output_tokens: z.number().default(4096),
+          /** OpenAI chat-completions `reasoning_effort` (e.g. "xhigh"). Ignored by
+           * the Anthropic style, whose thinking is a token budget instead.
+           * Reasoning tokens count against max_output_tokens: at high effort the
+           * answer is cut off unless that cap leaves room for them. */
+          reasoning_effort: z.string().nullable().default(null),
           timeout_s: z.number().default(240),
           max_packet_chars: z.number().default(60000),
           roles: z
@@ -148,6 +162,16 @@ const HorizonConfigFile = z.object({
           /** Space-separated ZCode tools an episode may not call. null ⇒ the
            * adapter default (interactive tools). */
           disallowed_tools: z.string().nullable().default(null),
+          /** Per role, on top of `disallowed_tools`. null ⇒ the role's default —
+           * planner: every tool; adjudicator: also nested calls and the web;
+           * executor: also nested calls (src/models/zcode.ts roleDisallowedTools).
+           * "" ⇒ nothing extra for that role. */
+          planner_disallowed_tools: z.string().nullable().default(null),
+          adjudicator_disallowed_tools: z.string().nullable().default(null),
+          executor_disallowed_tools: z.string().nullable().default(null),
+          /** `--locale` for every session. The CLI defaults to "auto"; the plan's
+           * China endpoint then answers in Chinese as readily as in English. */
+          locale: z.string().default("en-US"),
           /** Coding-plan login store (official CLI env ZCODE_CREDENTIALS_FILE;
            * must be an absolute path): the credentials.json written by
            * `zcode login`. An isolated session has its own HOME, so without
@@ -157,6 +181,14 @@ const HorizonConfigFile = z.object({
            * a private (0600) 32–4096 byte file that stands in for the OS keyring
            * on a headless host. Required with credentials_file. */
           credential_secret_file: z.string().default(""),
+          /** Pinned built-in provider catalog (official CLI env
+           * ZCODE_BUILTIN_PROVIDER_CONFIG_FILE): the model list a session resolves
+           * its selection against. Without it every fresh session starts from the
+           * catalog bundled with the CLI and refreshes from the CDN only after it
+           * has already resolved its model, so a model missing from the bundled
+           * revision is silently swapped for another. Refresh with
+           * `horizon catalog --refresh`. */
+          builtin_provider_config_file: z.string().default(""),
           /** Per-session ZCode data dirs are created under this root (empty ⇒
            * <root>/state/zcode-sessions). */
           data_base_root: z.string().default(""),

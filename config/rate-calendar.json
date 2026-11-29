@@ -2,28 +2,35 @@
   "version": 1,
   "plan_generation": "auto",
   "plan_generation_note": "auto infers the generation from CREDIT_LIMIT vs TOKENS_LIMIT rows in the quota endpoint (goal §6.2).",
-  "fetched_at": "2026-11-27",
+  "fetched_at": "2026-11-29",
   "formula": "credits_per_call = (input*m_in + cached*m_cached + output*m_out) / 10000 * time_multiplier",
   "credits_plan": {
     "models": {
       "glm-5.4": {
         "m_in": 4.6,
         "m_cached": 1.1,
-        "m_out": 18.4,
-        "confidence": "m_in/m_cached high, m_out low",
-        "source": "goal §5 cites ZCode plan pricing: GLM-5.4 cached input 1.1 credits per 10k tokens vs 4.6 uncached. m_out is not documented in the goal; seeded estimate pending self-calibration (§6.2 burn-model correction)."
+        "m_out": 16,
+        "confidence": "high",
+        "source": "docs.bigmodel.cn/cn/coding-plan/overview (GLM Coding Plan, personal credit plans; page dated 2026-11-24), fetched 2026-11-29: input 4.6, cached input 1.1, output 16 per 10k tokens. m_out was a seeded 18.4 estimate before that date."
       },
       "glm-5.3": {
         "m_in": 6.9,
-        "m_cached": 1.65,
-        "m_out": 27.6,
-        "confidence": "medium (derived)",
-        "source": "goal §5: on credit plans GLM-5.3 costs 1.5x GLM-5.4 per token; multipliers derived from glm-5.4 values."
+        "m_cached": 1.7,
+        "m_out": 24,
+        "confidence": "high",
+        "source": "same table, fetched 2026-11-29: input 6.9, cached input 1.7, output 24. On this plan GLM-5.3 costs more credits than GLM-5.4, not less."
+      },
+      "glm-5.3-flash": {
+        "m_in": 2.3,
+        "m_cached": 0.56,
+        "m_out": 8,
+        "confidence": "high (standard rate)",
+        "source": "same table, fetched 2026-11-29, standard rate: input 2.3, cached input 0.56, output 8. A limited-time promotion (2026-11-24 to 2026-12-24) halves these; promotions are not hardcoded, so spend is over-estimated while it runs and learned multipliers correct it from observation."
       }
     },
     "peak_multiplier": 1.0,
     "offpeak_multiplier": 0.5,
-    "source": "goal §6.8: on credit plans off-peak model usage is charged at 0.5x the standard rate (Z.ai docs fetched 2026-11-27)."
+    "source": "docs.bigmodel.cn/cn/coding-plan/overview fetched 2026-11-29: off-peak model calls are deducted at 50% of the base credits. (goal §6.8 said the same from the Z.ai docs on 2026-11-27.)"
   },
   "legacy_v2_plan": {
     "models": {
@@ -54,6 +61,6 @@
       "Public holidays are NOT assumed off-peak.",
       "Promotions (e.g. temporary all-day off-peak billing) are not hardcoded; learned multipliers handle them."
     ],
-    "source": "Z.ai docs fetched 2026-11-27, per goal §6.8."
+    "source": "docs.bigmodel.cn/cn/coding-plan/overview fetched 2026-11-29: peak hours are Monday-Friday 14:00-18:00 (UTC+8); every other hour, including weekends, is off-peak. (goal §6.8 said the same from the Z.ai docs on 2026-11-27.)"
   }
 }

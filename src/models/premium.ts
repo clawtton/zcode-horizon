@@ -9,6 +9,7 @@
 // The API key is read from an environment variable named in config — never
 // stored in the repo or passed to executors.
 
+import fs from "node:fs";
 import { type AgentAdapter, type EpisodeEnv } from "./adapter.ts";
 import type { EpisodeBudget, EpisodeResult } from "../mea/types.ts";
 import { clipMiddle } from "../mea/prompt-pack.ts";
@@ -18,7 +19,11 @@ export interface PremiumConfig {
   base_url: string;
   model: string;
   api_key_env: string;
+  /** Absolute path of a private file holding the key, for when `api_key_env` is unset. */
+  api_key_file?: string;
   max_output_tokens: number;
+  /** openai-chat only: `reasoning_effort` ("low" | "medium" | "high" | "xhigh" …). */
+  reasoning_effort?: string | null;
   timeout_s: number;
   max_packet_chars: number;
   roles: { planner: boolean; auditor: boolean };
@@ -43,13 +48,18 @@ export class PremiumTextAdapter implements AgentAdapter {
   }
 
   private apiKey(): string {
-    const key = process.env[this.cfg.api_key_env] ?? "";
-    if (!key) {
-      throw new PremiumKeyError(
-        `premium lane fails closed: env ${this.cfg.api_key_env} is empty — set it or disable models.premium`,
-      );
+    const fromEnv = process.env[this.cfg.api_key_env]?.trim();
+    if (fromEnv) return fromEnv;
+    if (this.cfg.api_key_file) {
+      try {
+        const fromFile = fs.readFileSync(this.cfg.api_key_file, "utf8").trim();
+        if (fromFile) return fromFile;
+      } catch {
+        /* unreadable: reported below with the env name, never with the path's contents */
+      }
     }
-    return key;
+    const where = this.cfg.api_key_file ? ` (or the file ${this.cfg.api_key_file})` : "";
+    throw new PremiumKeyError(`premium lane fails closed: env ${this.cfg.api_key_env} is empty${where} — set it or disable models.premium`);
   }
 
   async runEpisode(prompt: string, _env: EpisodeEnv, budget: EpisodeBudget): Promise<EpisodeResult> {
@@ -156,9 +166,13 @@ export class PremiumTextAdapter implements AgentAdapter {
         messages: [{ role: "user", content: packet }],
       };
     }
+    // `max_completion_tokens` is the parameter OpenAI's chat completions accept
+    // for reasoning models (`max_tokens` is refused by them), and it includes
+    // the reasoning tokens.
     return {
       model: this.cfg.model,
-      max_tokens: this.cfg.max_output_tokens,
+      max_completion_tokens: this.cfg.max_output_tokens,
+      ...(this.cfg.reasoning_effort ? { reasoning_effort: this.cfg.reasoning_effort } : {}),
       messages: [{ role: "user", content: packet }],
     };
   }

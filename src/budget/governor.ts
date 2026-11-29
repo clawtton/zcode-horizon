@@ -18,6 +18,9 @@ export interface GovernorSnapshot {
   projected_exhaustion_at: string | null;
   next_reset_at: string | null;
   peak_reserve_pec: number;
+  /** When the provider said an exhausted plan allowance returns; null unless
+   * the governor is EXHAUSTED on a quota failure that named a time. */
+  quota_resets_at?: string | null;
 }
 
 export interface GovernorDeps {
@@ -28,6 +31,7 @@ export interface GovernorDeps {
 export class BudgetGovernor {
   readonly ledger = new UsageLedger();
   private quotaFailed = false;
+  private quotaResetsAt: number | null = null;
   private lastReading: QuotaReading | null = null;
 
   constructor(
@@ -56,13 +60,19 @@ export class BudgetGovernor {
     return { billed: entry.billed_credits, pec: entry.pec, entry };
   }
 
-  markQuotaFailure(): void {
+  /** The provider refused work for lack of allowance. With `resetAt`, the
+   * governor EXHAUSTED state lifts by itself when that instant has passed —
+   * a plan's 5-hour ceiling, unlike a spend cap, comes back on its own. */
+  markQuotaFailure(resetAt?: string | null): void {
     this.quotaFailed = true;
+    const at = resetAt ? Date.parse(resetAt) : Number.NaN;
+    this.quotaResetsAt = Number.isFinite(at) ? at : null;
   }
 
   markReading(reading: QuotaReading): void {
     this.lastReading = reading;
     this.quotaFailed = false;
+    this.quotaResetsAt = null;
   }
 
   remainingFromReading(): number | null {
@@ -81,6 +91,10 @@ export class BudgetGovernor {
 
   /** §6.3 states. Projection: burn rate vs cap headroom and next reset. */
   snapshot(now: Date, nextResetAt: Date | null): GovernorSnapshot {
+    if (this.quotaFailed && this.quotaResetsAt !== null && now.getTime() >= this.quotaResetsAt) {
+      this.quotaFailed = false;
+      this.quotaResetsAt = null;
+    }
     const pecSpent = this.ledger.pecSpent();
     const cap = this.effectiveCap();
     const burnPerMinute = this.ledger.burnPerMinute(now);
@@ -124,6 +138,7 @@ export class BudgetGovernor {
           : null,
       next_reset_at: nextResetAt?.toISOString() ?? null,
       peak_reserve_pec: Number.isFinite(cap) ? cap * this.cfg.budget.peak_reserve_fraction : 0,
+      quota_resets_at: this.quotaFailed && this.quotaResetsAt !== null ? new Date(this.quotaResetsAt).toISOString() : null,
     };
   }
 

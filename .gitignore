@@ -15,3 +15,10 @@ benchmark/workspaces/
 test-results/
 # Deployment overrides (live mode, container paths, credential store) — never ship these.
 config/horizon.local.json
+# Fetched ZCode provider catalog, the per-role copies derived from it, and the dir
+# `horizon catalog --refresh` downloads it into
+state/zcode-builtin.json
+state/zcode-catalog-seed/
+state/role-*.json
+# The live usage ledger (goal §6.1): runtime state written by the serving process
+autonomy/usage-ledger.jsonl

@@ -188,9 +188,21 @@ From `docs.bigmodel.cn/cn/coding-plan/overview` (page dated 2026-11-24):
 
 **Found live.** When the plan's 5-hour allowance is used up the provider answers
 HTTP 429, code 1308: "已达到 5 小时的使用上限 … 将在 2026-11-29 18:22:56 重置".
-That is a quota, not a rate limit: the governor goes EXHAUSTED with that reset
-time, status says when it returns, and it lifts by itself then. The boot probe
-treats it the same way — the service starts, and episodes park. The allowance is
+That is a quota, not a rate limit. **Verified live:** the probe that found the
+ceiling parked with the reset time, the budget gate held the next two before they
+spent anything, and status read:
+
+```
+Budget: EXHAUSTED (off-peak) — 0/5000 PEC; plan quota resets at 2026-11-29 18:22 SGT Asia/Singapore; …
+Next: 3 probe(s) parked until the plan quota resets at 2026-11-29 18:22 SGT Asia/Singapore; they resume by themselves then
+```
+
+"Resume by themselves" needed building: a parked probe was never looked at
+again. The run now wakes at the reset the provider named (or re-checks every
+five minutes when none was named), re-opens the probes it parked for the budget
+(`BUDGET_RESUMED`) and dispatches them — tested end to end with a stand-in; the
+timed wake itself has not been observed live yet. The boot probe treats the
+ceiling the same way: the service starts, and episodes park. The allowance is
 shared with everything else on the plan, including the ZCode desktop session.
 
 ## Costs observed (GLM-5.4 executor, GLM-5.3 adjudicator, max effort)
@@ -213,7 +225,7 @@ PEC are peak-equivalent; at off-peak hours half as many credits are deducted.
 | Coding-plan login → headless episodes on the plan | **verified live**: bot → harness → planner → executor → adjudicator → verdict → stop, with priced ledger entries |
 | Catalog pin, per-role copies, stream model check, effort recorded | **verified live** |
 | Off-peak clock deferral of deferrable probes | implemented, tested offline; the 50% off-peak rate is the plan's published rule |
-| Plan ceiling (429/1308) parks the run and lifts at the reset | classified and tested against the live message; the lift is unit-tested |
+| Plan ceiling (429/1308): park, hold the rest, wake and resume | **verified live**: ceiling classified with its reset, next probes held by the gate, status line; the timed wake and resume are tested end to end with a stand-in |
 | Auditor verdict header | **not reliable yet**: of three live audits one was clean, one was refused by the read-only guard (git refreshing `.git/index` — now prevented), one ended with an empty final message (now an error). Not yet re-run. |
 | Ticketed off-peak lane from the harness | **not implemented** |
 

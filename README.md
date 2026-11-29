@@ -17,7 +17,7 @@ status reply any time, and a `final-report.md` answered only from audited eviden
   a vendored upstream subset serves as a byte-equal differential-test oracle
   (see [`NOTICE`](./NOTICE) and [`vendor/lh-harness/UPSTREAM.md`](./vendor/lh-harness/UPSTREAM.md)).
 - All gates except live mode run **offline on a mock adapter** — zero model spend.
-- Status: 202 unit/integration tests + 10 Playwright e2e, typecheck strict, all green.
+- Status: 203 unit/integration tests + 10 Playwright e2e, typecheck strict, all green.
 
 ---
 
@@ -54,7 +54,7 @@ networking gotchas, the instruction template, and the two-side E2E verification)
 ## Implementation status (honest)
 
 - **Works offline, tested**: MEA loop on the mock adapter, signed API, CLI, Rakazo bridge, event/control/claims/checkpoint machinery, premium planner/reviewer lane (any OpenAI/Anthropic-compatible API — see [`docs/two-lane-design.md`](./docs/two-lane-design.md)).
-- **Verified live on 2026-11-29** (BigModel coding plan, GLM‑5.4 executor / GLM‑5.3 adjudicator, via the Rakazo bot): a run went chat → bot → harness → planner → executor → adjudicator → verdict → clean stop, with every model call priced in the ledger from the model that actually ran. The intake expansion ran tool-less in 55 s on the first try. Setup and the real CLI's behaviours are in [`docs/coding-plan-login.md`](./docs/coding-plan-login.md).
+- **Verified live on 2026-11-29** (BigModel coding plan, GLM‑5.4 executor / GLM‑5.3 adjudicator, via the Rakazo bot): a run went chat → bot → harness → planner → executor → adjudicator → verdict → clean stop, with every model call priced in the ledger from the model that actually ran. The intake expansion ran tool-less in 55 s on the first try; with the premium lane on, GPT‑6.2 Sol at xhigh planned a run in 19 s for 420 input / 1,520 output tokens. Setup and the real CLI's behaviours are in [`docs/coding-plan-login.md`](./docs/coding-plan-login.md).
 - **Live, with known limits**: a headless GLM session always runs at the model's highest effort and can only run the first model listed for its provider (the harness pins the catalog and writes per-role copies); an OpenAI premium **planner** works, but the premium lane is tool-less, so a premium **auditor** reviews the executor's report rather than the workspace ([two-lane design](./docs/two-lane-design.md)); of three live audits one was clean, one was refused by the read-only guard (git touching its own index — now prevented) and one ended with an empty answer (now an error) — **not yet re-run**.
 - **Not implemented**: reaching the coding plan's ticketed off-peak ("idle") lane from the harness. Ordinary calls already bill at 50% off peak on that plan, which is what `offpeak_defer` uses.
 - **Partial**: async durable dispatch (intake probes dispatch async; stop fences in-flight rounds; full crash-recovery worker pending), startup resume.
@@ -112,7 +112,7 @@ Key invariants (each has a test):
 | Rakazo bridge | `rakazo-bot/` | Python stdlib client + TS client, approval policy, bot routine docs |
 | Learning | `src/learning/` | sim-store, dreamer compaction (audit reports only), playbooks (3 SUPPORTED promote / 2 REFUTED demote) |
 | Vendored oracle | `vendor/lh-harness/` | upstream subset @ `6340303`, byte-verified; `tests/parity/` asserts TS ≡ Python JSON |
-| Tests | `tests/` | 202 vitest + 10 Playwright e2e + parity + 12 guard mutation tests |
+| Tests | `tests/` | 203 vitest + 10 Playwright e2e + parity + 12 guard mutation tests |
 
 ## Configuration
 
@@ -162,7 +162,7 @@ the systemd credential store — **never in the repo**.
 Reproduce any time, offline:
 
 ```bash
-npm run typecheck && npm test        # gates 1–2 (202 tests, 0 skipped)
+npm run typecheck && npm test        # gates 1–2 (203 tests, 0 skipped)
 npx tsx src/orchestrator/cli.ts dry-run                                # gate 4: 22 sections
 npx tsx src/orchestrator/cli.ts simulate --hours 10 --start "Mon 10:00 Asia/Singapore"
 npx tsx src/orchestrator/cli.ts simulate --hours 168 --fast            # gate 5b: weekly pacing + calendar drift

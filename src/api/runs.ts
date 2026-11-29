@@ -17,7 +17,7 @@ import { FrontierStore, type FrontierNode } from "../frontier/frontier.ts";
 import { TaskStateStore, initTaskStateFile } from "../mea/task-state.ts";
 import { makeProvisionalBrief, type ProvisionalBrief } from "../intake/brief.ts";
 import { runExpansion, writeIntakeFiles, fallbackExpansion, type ExpansionOutput } from "../intake/expand.ts";
-import { dispatchProbe, accountModelCall, type ProbeOutcome, type ProbeSpec } from "../mea/loop.ts";
+import { dispatchProbe, accountModelCall, PARKED_FOR_BUDGET, type ProbeOutcome, type ProbeSpec } from "../mea/loop.ts";
 import { isPremiumAdapter, type AgentAdapter } from "../models/adapter.ts";
 import type { Contract } from "../mea/types.ts";
 import { writeAtomic } from "../mea/types.ts";
@@ -69,6 +69,8 @@ interface RunState {
   /** Probe rounds in flight, by probe class (scheduling context, goal §6.8). */
   runningByClass: Record<ProbeClass, number>;
   drainTimer: NodeJS.Timeout | null;
+  /** Wake-up for probes parked by an exhausted budget (separate from the off-peak drain). */
+  quotaTimer: NodeJS.Timeout | null;
 }
 
 export interface RunServiceOptions {
@@ -172,6 +174,7 @@ export class RunService {
       scheduler: this.opts.scheduler ? this.opts.scheduler(runDir) : null,
       runningByClass: { critical: 0, cheap: 0, standard: 0, deferrable: 0 },
       drainTimer: null,
+      quotaTimer: null,
     };
     this.runs.set(runId, state);
     if (!this.opts.governor && this.opts.governorForRun) {
@@ -425,6 +428,7 @@ export class RunService {
       ledgerFile: this.ledgerFile,
       contract: state.contract ?? state.brief.provisional_contract,
       autonomy: this.autonomy.bind(this),
+      onBudgetPark: (resetAt: string | null) => this.scheduleQuotaWake(runId, state, resetAt),
     };
   }
 
@@ -527,8 +531,16 @@ export class RunService {
       `Last adjudicated: ${lastAdjudicated(state)}`,
       `Budget: ${budget.state} (${budget.peak_or_offpeak.label})${budgetSuffix(budget)}; ${boundary.label} at ${boundary.at_sgt} Asia/Singapore`,
     ];
+    // Probes parked by an exhausted budget are neither pending nor dispatched: say
+    // so, and when they come back by themselves.
+    const parkedForBudget = (await state.frontier.load()).nodes.filter((n) => n.status === "parked" && n.dead_reason?.startsWith(PARKED_FOR_BUDGET)).length;
+    const resetAt = budget.quota_resets_at ? Date.parse(budget.quota_resets_at) : Number.NaN;
     if (state.stopRequested) {
       lines.push(`Run is stopped. ${pending} pending record(s) cancelled with it.`);
+    } else if (parkedForBudget > 0 && budget.state === "EXHAUSTED") {
+      lines.push(
+        `Next: ${parkedForBudget} probe(s) parked until the plan quota resets${Number.isFinite(resetAt) ? ` at ${sgtParts(new Date(resetAt)).iso_sgt} Asia/Singapore` : ""}; they resume by themselves then`,
+      );
     } else if (deferred > 0) {
       lines.push(`Next: ${deferred} probe(s) deferred to the next off-peak window; ${pending} pending record(s); ${blocked} blocked`);
     } else {
@@ -550,6 +562,10 @@ export class RunService {
     if (state.drainTimer) {
       clearTimeout(state.drainTimer);
       state.drainTimer = null;
+    }
+    if (state.quotaTimer) {
+      clearTimeout(state.quotaTimer);
+      state.quotaTimer = null;
     }
     // Off-peak deferrals die with the run: the queue file keeps the history.
     const deferred = state.scheduler?.queueDepth() ?? 0;
@@ -752,6 +768,63 @@ export class RunService {
     void this.drainDeferred(runId).catch((err) => {
       void this.autonomy(`off-peak drain failed for ${runId}: ${err instanceof Error ? err.message : String(err)}`);
     });
+  }
+
+  /** Wake the run when an exhausted budget may be back: at the reset the
+   * provider named, or every five minutes when it named none. Separate from the
+   * off-peak drain timer, which keeps its own schedule. */
+  private scheduleQuotaWake(runId: string, state: RunState, resetAt: string | null): void {
+    if (state.stopRequested) return;
+    const reset = resetAt ? Date.parse(resetAt) : Number.NaN;
+    const delayMs = Number.isFinite(reset)
+      ? Math.min(Math.max(reset - Date.now() + 15_000, 1_000), 12 * 3_600_000)
+      : 5 * 60_000;
+    if (state.quotaTimer) clearTimeout(state.quotaTimer);
+    const timer = setTimeout(() => {
+      state.quotaTimer = null;
+      void this.reviveBudgetParked(runId).catch((err) => {
+        void this.autonomy(`budget wake failed for ${runId}: ${err instanceof Error ? err.message : String(err)}`);
+      });
+    }, delayMs);
+    timer.unref?.();
+    state.quotaTimer = timer;
+    state.events
+      .append("BUDGET_STATE", {
+        state: "EXHAUSTED",
+        parked_until: Number.isFinite(reset) ? resetAt : null,
+        note: Number.isFinite(reset) ? "probes park until the plan's reset; the run wakes then" : "probes park; the run re-checks every 5 minutes",
+      })
+      .catch((err: unknown) => {
+        // Never swallowed: a run that thinks it will wake, and will not, is the worst outcome here.
+        void this.autonomy(`budget state event failed for ${runId}: ${err instanceof Error ? err.message : String(err)}`);
+      });
+  }
+
+  /** Re-open the probes that parked for their budget — but only once the budget
+   * is really back — and dispatch them. Public so an operator — or a test — can
+   * force the check. Returns how many probes resumed. */
+  async reviveBudgetParked(runId: string): Promise<number> {
+    const state = this.runs.get(runId);
+    if (!state || state.stopRequested) return 0;
+    const governor = this.governorFor(runId);
+    const snapshot = governor?.snapshot(new Date(), null);
+    if (snapshot?.state === "EXHAUSTED") {
+      this.scheduleQuotaWake(runId, state, snapshot.quota_resets_at ?? null); // not yet: look again later
+      return 0;
+    }
+    let resumed = 0;
+    for (const node of (await state.frontier.load()).nodes) {
+      if (state.stopRequested) break;
+      if (node.kind !== "probe" || node.status !== "parked" || !node.dead_reason?.startsWith(PARKED_FOR_BUDGET)) continue;
+      // `undefined` is dropped by the store's merge, so the marker is replaced, not kept.
+      await state.frontier.setStatus(node.id, "open", { dead_reason: undefined });
+      await state.events.append("BUDGET_RESUMED", { probe_id: node.id });
+      resumed += 1;
+      const fresh = (await state.frontier.load()).nodes.find((n) => n.id === node.id);
+      if (fresh) await this.dispatchScheduled(runId, state, this.specForNode(state, fresh));
+    }
+    if (resumed > 0) await this.writeHandoff(runId);
+    return resumed;
   }
 
   /** Re-decide every queued probe now. Public so resume — or a test — can force it. */

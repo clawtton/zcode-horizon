@@ -408,6 +408,61 @@ describe("an exhausted plan allowance", () => {
   }, 30000);
 });
 
+describe("the plan's ceiling, end to end (found live, 2026-11-29)", () => {
+  it("probes that parked for the ceiling re-open and run when the allowance is back", async () => {
+    const { cfg } = await makeSandboxRoot();
+    const LIVE_429 = "[1308][已达到 5 小时的使用上限。您的限额将在 2099-01-01 18:22:56 重置。] responseStatus: 429";
+    let quotaOut = true;
+    const glm = new MockAdapter({ model: "glm-5.4-mock" });
+    const executor: AgentAdapter = {
+      name: "mock-plan-executor",
+      runEpisode: (prompt, env, budget) =>
+        quotaOut
+          ? Promise.resolve({ status: "error" as const, actions_log: "", duration_ms: 1, error: LIVE_429, metadata: { exit_code: 1 } })
+          : glm.runEpisode(prompt, env, budget),
+    };
+    const governor = new BudgetGovernor(cfg.horizon, cfg.rateCalendar, { capPec: cfg.defaultEnvelope.budget_cap_pec });
+    const service = new RunService(
+      cfg,
+      { primary: executor, secondary: new MockAdapter({ model: "glm-5.3-mock" }), planner: new MockAdapter({ model: "glm-5.4-mock" }) },
+      { runsRoot: path.join(cfg.root, "runs"), governor },
+    );
+    const handle = service.createOperatorRun({ text: TEXT, chat_id: "c", sender_id: "test-sender" });
+    await service.waitForExpansion(handle.run_id);
+    const runDir = path.join(cfg.root, "runs", handle.run_id);
+
+    // The first probe found the ceiling; the gate stopped the rest before they spent anything.
+    let events = readEvents(runDir);
+    const ceilings = events.filter((e) => e.type === "BUDGET_EXHAUSTED");
+    expect(ceilings[0]!.payload["kind"]).toBe("quota");
+    expect(ceilings[0]!.payload["reset_at"]).toBe("2099-01-01T10:22:56.000Z"); // 18:22:56, Beijing time
+    expect(ceilings.length).toBeGreaterThanOrEqual(2);
+    expect(ceilings.slice(1).every((e) => e.payload["quota_resets_at"] === "2099-01-01T10:22:56.000Z")).toBe(true);
+    expect(events.filter((e) => e.type === "BLOCKED").map((e) => e.payload["reason"])).toContain(
+      "plan quota exhausted; parked until the provider's reset",
+    );
+    expect(events.filter((e) => e.type === "DISPATCH")).toHaveLength(1); // nothing else was sent into a closed ceiling
+    expect(events.some((e) => e.type === "BUDGET_STATE" && e.payload["parked_until"] === "2099-01-01T10:22:56.000Z")).toBe(true); // the wake is set
+    expect((await service.status(handle.run_id)).find((l) => l.startsWith("Next:"))).toMatch(
+      /^Next: 3 probe\(s\) parked until the plan quota resets at 2099-01-01 18:22 SGT Asia\/Singapore; they resume by themselves then$/,
+    );
+
+    // While the budget is still gone, a wake changes nothing.
+    expect(await service.reviveBudgetParked(handle.run_id)).toBe(0);
+
+    // The allowance returns (a quota reading clears the governor): the wake-up re-opens and runs what parked.
+    quotaOut = false;
+    governor.markReading({ window: "5h", unit: 3, limit_type: "CREDIT_LIMIT", remaining: 100, used: null, total: 200, reset_at: null, source: "quota_endpoint", confidence: "medium" });
+    expect(await service.reviveBudgetParked(handle.run_id)).toBe(3);
+    events = readEvents(runDir);
+    expect(events.filter((e) => e.type === "BUDGET_RESUMED").map((e) => e.payload["probe_id"]).sort()).toEqual(["p-1", "p-2", "p-3"]);
+    expect(events.filter((e) => e.type === "DISPATCH")).toHaveLength(4);
+    expect(events.filter((e) => e.type === "ADJUDICATED")).toHaveLength(3); // every revived probe ran its full round
+    expect(events.filter((e) => e.type === "EXECUTOR_REPORT" && e.payload["outcome"] !== "error:error")).toHaveLength(3);
+    await service.stop(handle.run_id, "test-sender");
+  }, 30000);
+});
+
 describe("live budget wiring (goal §6.3)", () => {
   it("records every model call in the ledger, persists it, and reports real spend in status/handoff", async () => {
     const { cfg } = await makeSandboxRoot();

@@ -37,6 +37,10 @@ export interface RunCtx {
   contract: unknown;
   /** §3.6 autonomy audit-trail append. */
   autonomy: (line: string) => Promise<void>;
+  /** Called when a probe parks because its budget is gone. `resetAt` is when
+   * the provider said the allowance returns, if it said. The run wakes then and
+   * re-opens what it parked — a parked probe is otherwise never looked at again. */
+  onBudgetPark?: (resetAt: string | null) => void;
 }
 
 export function autonomyFile(cfg: Config): string {

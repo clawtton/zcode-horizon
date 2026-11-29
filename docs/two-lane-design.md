@@ -33,9 +33,12 @@ the effort *is* a setting. That tilts the planner role further toward premium.
 
 **What each role becomes.**
 
-- **Planner → OpenAI: a clean fit.** The intake expansion is text in, JSON out,
-  with no tools — exactly what the premium lane is. One call per run (plus at
-  most one repair), a few thousand tokens in.
+- **Planner → OpenAI: a clean fit — verified live (2026-11-29).** The intake
+  expansion is text in, JSON out, with no tools — exactly what the premium lane
+  is. GPT‑6.2 Sol at `xhigh` returned a valid 2,119-character brief on the first
+  try, in English, in 19 s: **420 input and 1,520 output tokens** for the whole
+  planning call (GLM‑5.4 at max effort took 55 s and 6,732 output tokens for the
+  same job; with tools, 402 s).
 - **Adjudicator → OpenAI: reviews the report, not the workspace — for now.** The
   premium lane is tool-less by design. A GLM adjudicator opens the workspace and
   checks it; an OpenAI one sees only the contract, the executor's report and the

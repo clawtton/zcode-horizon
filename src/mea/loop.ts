@@ -86,6 +86,10 @@ async function gitShaAsync(workspace: string): Promise<string | null> {
   }
 }
 
+/** The `dead_reason` a probe carries while parked for its budget — the marker
+ * the run uses to find and revive them when the allowance returns. */
+export const PARKED_FOR_BUDGET = "budget exhausted";
+
 export async function dispatchProbe(ctx: RunCtx, spec: ProbeSpec): Promise<ProbeOutcome> {
   if (ctx.isStopped()) {
     return { probe_id: spec.probeId, verdict: "SKIPPED", completion: "blocked", integrity: "clean", contract_audit: "unknown", note: "stop requested" };
@@ -121,7 +125,8 @@ export async function dispatchProbe(ctx: RunCtx, spec: ProbeSpec): Promise<Probe
           pec_cap: snapshot.pec_cap,
           quota_resets_at: snapshot.quota_resets_at ?? null,
         });
-        await ctx.frontier.setStatus(spec.frontierNodeId ?? spec.probeId, "parked", { dead_reason: "budget exhausted" });
+        ctx.onBudgetPark?.(snapshot.quota_resets_at ?? null);
+        await ctx.frontier.setStatus(spec.frontierNodeId ?? spec.probeId, "parked", { dead_reason: PARKED_FOR_BUDGET });
         return {
           probe_id: spec.probeId,
           verdict: "SKIPPED",
@@ -239,6 +244,22 @@ export async function dispatchProbe(ctx: RunCtx, spec: ProbeSpec): Promise<Probe
         ...(failure ? { kind: failure.kind, routing } : {}),
       });
       await ctx.events.append("EXECUTOR_REPORT", { probe_id: spec.probeId, outcome: `error:${executorResult.status}` });
+      if (failure && routing === "exhausted" && ctx.governor) {
+        // Quota is never a probe failure (§8): the probe that discovered the
+        // ceiling parks exactly like the ones the gate stops, with the marker the
+        // run uses to revive them when the allowance returns.
+        ctx.onBudgetPark?.(failure.reset_at ?? null);
+        await ctx.frontier.setStatus(spec.frontierNodeId ?? spec.probeId, "parked", { dead_reason: `${PARKED_FOR_BUDGET}: plan quota` });
+        await ctx.events.append("BLOCKED", { probe_id: spec.probeId, reason: "plan quota exhausted; parked until the provider's reset" });
+        return {
+          probe_id: spec.probeId,
+          verdict: "SKIPPED",
+          completion: "blocked",
+          integrity: "clean",
+          contract_audit: "unknown",
+          note: "budget exhausted; dispatch halted (goal §6.3)",
+        };
+      }
       await ctx.frontier.setStatus(spec.frontierNodeId ?? spec.probeId, "parked", { dead_reason: `executor ${executorResult.status}` });
       await ctx.events.append("BLOCKED", { probe_id: spec.probeId, reason: `executor ${executorResult.status}` });
       return {

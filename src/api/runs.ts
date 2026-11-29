@@ -18,6 +18,15 @@ import { TaskStateStore, initTaskStateFile } from "../mea/task-state.ts";
 import { makeProvisionalBrief, type ProvisionalBrief } from "../intake/brief.ts";
 import { runExpansion, writeIntakeFiles, fallbackExpansion, type ExpansionOutput } from "../intake/expand.ts";
 import { dispatchProbe, accountModelCall, PARKED_FOR_BUDGET, type ProbeOutcome, type ProbeSpec } from "../mea/loop.ts";
+import {
+  acceptanceStatusLines,
+  buildDirectorPrompt,
+  digestRounds,
+  objectiveSatisfied,
+  runDirector,
+  trailingZeroYield,
+  type RoundDigest,
+} from "../mea/director.ts";
 import { isPremiumAdapter, type AgentAdapter } from "../models/adapter.ts";
 import type { Contract } from "../mea/types.ts";
 import { writeAtomic } from "../mea/types.ts";
@@ -71,6 +80,16 @@ interface RunState {
   drainTimer: NodeJS.Timeout | null;
   /** Wake-up for probes parked by an exhausted budget (separate from the off-peak drain). */
   quotaTimer: NodeJS.Timeout | null;
+  /** True while the Manage step (the director loop) is running for this run. */
+  directing: boolean;
+  directorRounds: number;
+  /** Protocol/completion correction handed to the director's next round. */
+  directorFeedback: string | null;
+  directorDoneRefusals: number;
+  /** Set when the director routed ask/blocked: the run waits for an amendment. */
+  waitingFor: { kind: "ask" | "blocked"; text: string } | null;
+  /** Off-peak deferrals cancelled by a stop, for the final report. */
+  deferredCancelled: number;
 }
 
 export interface RunServiceOptions {
@@ -175,6 +194,12 @@ export class RunService {
       runningByClass: { critical: 0, cheap: 0, standard: 0, deferrable: 0 },
       drainTimer: null,
       quotaTimer: null,
+      directing: false,
+      directorRounds: 0,
+      directorFeedback: null,
+      directorDoneRefusals: 0,
+      waitingFor: null,
+      deferredCancelled: 0,
     };
     this.runs.set(runId, state);
     if (!this.opts.governor && this.opts.governorForRun) {
@@ -367,6 +392,7 @@ export class RunService {
         probe_class: "deferrable",
         depends_on: [],
         anchor: { knowledge_node_id: source.node.id },
+        meta: { exploration: true },
       });
       probeIds.push(probeNode.id);
       state.frontier.registerAnchor({ frontier_node_id: probeNode.id, knowledge_node_id: source.node.id });
@@ -398,9 +424,238 @@ export class RunService {
       if (!node) continue;
       await this.dispatchScheduled(runId, state, this.specForNode(state, node));
     }
-    await this.writeHandoff(runId);
+    // The Manage step (goal-v3 §5): now that the exploration rounds have
+    // settled, the director routes the next one — and keeps doing so after
+    // every settled round until the objective is met, abandoned, or stopped.
+    await this.directAndContinue(runId, state);
+    if (!state.stopRequested) await this.writeHandoff(runId); // a finished run ends at RUN_STOPPED
     return { degraded };
   }
+
+  /** Every settled round as the director sees it: the audit reports on disk
+   * plus what each probe was. */
+  private async settledRounds(state: RunState): Promise<RoundDigest[]> {
+    const reportsDir = path.join(state.runDir, "state/reports");
+    let files: string[] = [];
+    try {
+      files = (await fsp.readdir(reportsDir)).filter((f) => f.endsWith(".audit.json")).sort();
+    } catch {
+      return [];
+    }
+    const reports: { probeId: string; completion: string; integrity: string; contract_audit: string; state_summary?: string; action_guidance?: string }[] = [];
+    for (const file of files) {
+      try {
+        const r = JSON.parse(await fsp.readFile(path.join(reportsDir, file), "utf8")) as Record<string, unknown>;
+        reports.push({
+          probeId: String(r["probe_id"]),
+          completion: String(r["completion"]),
+          integrity: String(r["integrity"]),
+          contract_audit: String(r["contract_audit"]),
+          state_summary: typeof r["state_summary"] === "string" ? r["state_summary"] : undefined,
+          action_guidance: typeof r["action_guidance"] === "string" ? r["action_guidance"] : undefined,
+        });
+      } catch {
+        /* a half-written report is not a settled round */
+      }
+    }
+    const titles = new Map(
+      (await state.frontier.load())
+        .nodes.filter((n) => n.kind === "probe")
+        .map((n) => [n.id, { title: String((n.meta?.["goal"] as string | undefined) ?? n.title), exploration: n.meta?.["exploration"] === true }]),
+    );
+    return digestRounds(reports, titles, this.cfg.horizon.mea.prompt_pack.audit_report_compact_chars);
+  }
+
+  /** The Manage step. One director loop per run; it yields whenever a probe is
+   * still queued, parked or running — that probe's completion comes back here. */
+  private async directAndContinue(runId: string, state: RunState): Promise<void> {
+    if (state.directing || state.stopRequested || state.paused || state.waitingFor) return;
+    state.directing = true;
+    try {
+      for (let step = 0; step < 10_000; step++) {
+        if (state.stopRequested || state.paused || state.waitingFor) return;
+        const unsettled = (await state.frontier.load()).nodes.filter((n) => n.kind === "probe" && (n.status === "open" || n.status === "dispatched"));
+        if (unsettled.length > 0) return;
+        if (!(await this.directOnce(runId, state))) return;
+      }
+    } finally {
+      state.directing = false;
+      // A finished run's last event is RUN_STOPPED (finishRun wrote the handoff).
+      if (!state.stopRequested) await this.writeHandoff(runId);
+    }
+  }
+
+  /** One director round. Returns true when the loop should go around again. */
+  private async directOnce(runId: string, state: RunState): Promise<boolean> {
+    const contract = state.contract;
+    if (!contract) return false;
+    const mea = this.cfg.horizon.mea;
+    // An exhausted budget is not the director's to work around: nothing it can
+    // route would run. The run comes back here when the budget does.
+    if (this.governorFor(runId)?.snapshot(new Date(), null).state === "EXHAUSTED") return false;
+    const rounds = await this.settledRounds(state);
+    const dispatched = rounds.filter((r) => !r.exploration).length;
+
+    // Abandon criteria are the contract's own. Only director-dispatched rounds
+    // count for yield: the intake's exploration rounds explore, they do not deliver.
+    const criteria = contract.abandon_criteria;
+    const zeroYield = trailingZeroYield(rounds);
+    const snapshot = this.governorFor(runId)?.snapshot(new Date(), null);
+    const spentFraction = snapshot && snapshot.pec_cap > 0 ? snapshot.pec_spent / snapshot.pec_cap : 0;
+    const abandoned =
+      zeroYield > 0 && zeroYield >= criteria.abandon_zero_yield_cycles
+        ? `abandon criteria: ${zeroYield} director-dispatched round(s) in a row without a supported result (contract allows ${criteria.abandon_zero_yield_cycles})`
+        : criteria.abandon_spend_fraction < 1 && spentFraction >= criteria.abandon_spend_fraction
+          ? `abandon criteria: ${Math.round(spentFraction * 100)}% of the budget spent (contract allows ${Math.round(criteria.abandon_spend_fraction * 100)}%)`
+          : null;
+    if (abandoned) {
+      await state.events.append("OBJECTIVE_ABANDONED", { reason: abandoned, rounds: rounds.length });
+      await this.finishRun(runId, state, abandoned, "director");
+      return false;
+    }
+
+    const round = state.directorRounds + 1;
+    if (round > mea.max_director_rounds) {
+      await this.finishRun(runId, state, `director round budget exhausted after ${dispatched} director-dispatched round(s); the objective is not met`, "director");
+      return false;
+    }
+    const records = state.taskState.records;
+    const satisfied = objectiveSatisfied(records, contract);
+    // Audited state decides "met" — with or without the director's say-so, and
+    // without spending a director call on a question already answered.
+    if (satisfied.met) {
+      await state.events.append("DIRECTOR_DECISION", { round: state.directorRounds, route: "done", accepted: true, missing: [], decided_by: "audited state" });
+      await this.finishRun(runId, state, `objective met: every required acceptance item completed by a clean audit after ${dispatched} director-dispatched round(s)`, "director");
+      return false;
+    }
+    state.directorRounds = round;
+    const taskState = records.map((r) => `- [${r.kind}/${r.status}] ${r.id}: ${r.title}${r.acceptance_id ? ` (acceptance ${r.acceptance_id})` : ""}`).join("\n") || "(empty)";
+    const prompt = buildDirectorPrompt({
+      runId,
+      round,
+      maxRounds: mea.max_director_rounds,
+      objective: state.brief.text,
+      contract,
+      taskState,
+      acceptanceStatus: acceptanceStatusLines(records, contract),
+      rounds,
+      feedback: state.directorFeedback,
+      historyChars: mea.prompt_pack.role_history_chars,
+    });
+    const acceptanceIds = contract.acceptance.map((a) => a.id);
+    const { decision, model, report } = await runDirector(this.ctx(runId, state), { prompt, round, contractAcceptanceIds: acceptanceIds });
+    await fsp.mkdir(path.join(state.runDir, "state/reports"), { recursive: true });
+    await writeAtomic(path.join(state.runDir, "state/reports", `director.round-${round}.md`), `${prompt}\n\n---\n\n${report || "(the director produced no answer)"}\n`);
+
+    if (!decision) {
+      state.directorFeedback =
+        "Your last answer did not follow the protocol. It must contain `Current task state:`, `Dependency assessment:`, and exactly one route line — `Next: cli` with `Task:` and `Acceptance criteria:`, `Next: ask` with `Question:`, `Next: done`, or `Next: blocked`.";
+      await state.events.append("DIRECTOR_DECISION", { round, route: "invalid", model });
+      return true;
+    }
+    state.directorFeedback = null;
+
+    if (decision.route === "done") {
+      state.directorDoneRefusals += 1;
+      await state.events.append("DIRECTOR_DECISION", { round, route: "done", accepted: false, missing: satisfied.missing, model });
+      const why = `You routed done, but ${satisfied.missing.length} required acceptance item(s) are NOT completed by a clean audit: ${satisfied.missing.join(", ")}. Route a cli subtask that addresses them, or route ask / blocked and say why.`;
+      if (state.directorDoneRefusals >= 3) {
+        await this.waitForHuman(
+          runId,
+          state,
+          "blocked",
+          `The director declared the objective met ${state.directorDoneRefusals} times, but these required acceptance items are not completed by a clean audit: ${satisfied.missing.join(", ")}.`,
+        );
+        return false;
+      }
+      state.directorFeedback = why;
+      return true;
+    }
+    if (decision.route === "ask" || decision.route === "blocked") {
+      await state.events.append("DIRECTOR_DECISION", { round, route: decision.route, model });
+      const text = decision.route === "ask" ? (decision.question ?? "") : decision.rationale || "";
+      await this.waitForHuman(runId, state, decision.route, text || "(the director gave no reason)");
+      return false;
+    }
+
+    // cli: one subtask, one full round — on the frontier like any other probe:
+    // under the run's subgoal, anchored to the knowledge node the intake's
+    // probes are anchored to.
+    const graph = await state.frontier.load();
+    const probeId = `p-${graph.nodes.filter((n) => n.kind === "probe").length + 1}`;
+    const knowledgeNodeId = graph.nodes.find((n) => n.kind === "probe" && n.anchor)?.anchor?.knowledge_node_id ?? "";
+    const node = await state.frontier.addNode({
+      id: probeId,
+      kind: "probe",
+      title: (decision.task ?? "").slice(0, 140),
+      status: "open",
+      probe_class: "standard",
+      depends_on: [],
+      ...(knowledgeNodeId ? { anchor: { knowledge_node_id: knowledgeNodeId } } : {}),
+      meta: { goal: decision.task, acceptance: decision.acceptanceIds, director_round: round },
+    });
+    if (knowledgeNodeId) state.frontier.registerAnchor({ frontier_node_id: probeId, knowledge_node_id: knowledgeNodeId });
+    const subgoal = graph.nodes.find((n) => n.kind === "subgoal");
+    if (subgoal) await state.frontier.addEdge(subgoal.id, probeId, "decomposes");
+    await state.events.append("PROBE_PROPOSED", {
+      probe_id: probeId,
+      probe_class: "standard",
+      anchor: node.anchor ?? null,
+      title: node.title,
+      read_only: false,
+      source: "director",
+      director_round: round,
+      acceptance: decision.acceptanceIds,
+    });
+    await state.events.append("DIRECTOR_DECISION", { round, route: "cli", probe_id: probeId, acceptance: decision.acceptanceIds, model });
+    await this.dispatchScheduled(runId, state, this.specForNode(state, node));
+    return true;
+  }
+
+  /** The director needs a human: the run waits where it is until amended. */
+  private async waitForHuman(runId: string, state: RunState, kind: "ask" | "blocked", text: string): Promise<void> {
+    state.waitingFor = { kind, text: text.slice(0, 600) };
+    await this.autonomy(`run ${runId} waits for a human (${kind}): ${text.slice(0, 300)}`);
+    await this.writeHandoff(runId);
+  }
+
+  /** Terminal state: flags down, the final report from audited state only,
+   * then RUN_STOPPED. Never waits on in-flight work (the director calls this
+   * from inside its own loop). */
+  private async finishRun(runId: string, state: RunState, reason: string, by: string, receipt?: { command: string; revision: number }): Promise<void> {
+    state.stopRequested = true;
+    state.stopping = true;
+    if (state.drainTimer) {
+      clearTimeout(state.drainTimer);
+      state.drainTimer = null;
+    }
+    if (state.quotaTimer) {
+      clearTimeout(state.quotaTimer);
+      state.quotaTimer = null;
+    }
+    state.waitingFor = null;
+    const records = state.taskState.records;
+    const contract = state.contract;
+    const acceptance = (contract?.acceptance ?? []).map((a) => `${a.id}: ${records.find((r) => r.acceptance_id === a.id)?.status ?? "pending"}`);
+    const deferred = state.deferredCancelled || state.scheduler?.queueDepth() || 0;
+    const summary = [
+      `# Final report — ${runId}`,
+      ``,
+      `- Reason: ${reason} (by ${by})`,
+      `- Objective: ${contract?.objective ?? state.brief.text}`,
+      `- Records: ${records.filter((r) => r.status === "completed").length} completed / ${records.length} total`,
+      ...(acceptance.length > 0 ? [`- Acceptance: ${acceptance.join("; ")}`] : []),
+      `- Director rounds: ${state.directorRounds} of at most ${this.cfg.horizon.mea.max_director_rounds}`,
+      ...(deferred > 0 ? [`- Off-peak deferrals cancelled: ${deferred}`] : []),
+      `- Answered from audited task state only (goal §3.3).`,
+    ].join("\n") + "\n";
+    await writeAtomic(path.join(state.runDir, "final-report.md"), summary);
+    await this.writeHandoff(runId);
+    if (receipt) await state.events.append("CONTROL_RECEIPT", { command: receipt.command, revision: receipt.revision, status: "applied" });
+    await state.events.append("RUN_STOPPED", { reason, by });
+    await this.autonomy(`run ${runId} stopped: ${reason} (by ${by})`);
+  }
+
 
   private runDirFor(runId: string): string {
     const dir = safeRunDir(this.runsRoot, runId);
@@ -537,6 +792,9 @@ export class RunService {
     const resetAt = budget.quota_resets_at ? Date.parse(budget.quota_resets_at) : Number.NaN;
     if (state.stopRequested) {
       lines.push(`Run is stopped. ${pending} pending record(s) cancelled with it.`);
+    } else if (state.waitingFor) {
+      lines.push(`Waiting for you — the director ${state.waitingFor.kind === "ask" ? "asks" : "is blocked"}: ${state.waitingFor.text.slice(0, 280)}`);
+      lines.push(`To answer: amend ${runId} <your answer>`);
     } else if (parkedForBudget > 0 && budget.state === "EXHAUSTED") {
       lines.push(
         `Next: ${parkedForBudget} probe(s) parked until the plan quota resets${Number.isFinite(resetAt) ? ` at ${sgtParts(new Date(resetAt)).iso_sgt} Asia/Singapore` : ""}; they resume by themselves then`,
@@ -567,9 +825,11 @@ export class RunService {
       clearTimeout(state.quotaTimer);
       state.quotaTimer = null;
     }
+    state.waitingFor = null;
     // Off-peak deferrals die with the run: the queue file keeps the history.
     const deferred = state.scheduler?.queueDepth() ?? 0;
     state.scheduler?.clear();
+    state.deferredCancelled = deferred;
     await state.events.append("CONTROL_COMMAND", { command: "stop", revision: command.revision, by });
     // §1.1: halt dispatch promptly, then fence in-flight work. The worker
     // observes stopRequested between stages; give it up to 30s to settle so
@@ -581,21 +841,7 @@ export class RunService {
       ]);
     }
     // Stop condition §3.3: write final report, reply.
-    const runDir = this.runDirFor(runId);
-    const records = state.taskState.records;
-    const summary = [
-      `# Final report — ${runId}`,
-      ``,
-      `- Reason: ${reason} (by ${by})`,
-      `- Objective: ${state.contract?.objective ?? state.brief.text}`,
-      `- Records: ${records.filter((r) => r.status === "completed").length} completed / ${records.length} total`,
-      ...(deferred > 0 ? [`- Off-peak deferrals cancelled: ${deferred}`] : []),
-      `- Answered from audited task state only (goal §3.3).`,
-    ].join("\n") + "\n";
-    await writeAtomic(path.join(runDir, "final-report.md"), summary);
-    await state.events.append("CONTROL_RECEIPT", { command: "stop", revision: command.revision, status: "applied" });
-    await state.events.append("RUN_STOPPED", { reason, by });
-    await this.autonomy(`run ${runId} stopped by ${by}: ${reason}`);
+    await this.finishRun(runId, state, reason, by, { command: "stop", revision: command.revision });
   }
 
   async pause(runId: string, by: string): Promise<void> {
@@ -618,6 +864,7 @@ export class RunService {
     await state.events.append("CONTROL_RECEIPT", { command: "resume", revision: command.revision, status: "applied" });
     // Anything deferred while paused gets a fresh scheduling decision now.
     if ((state.scheduler?.queueDepth() ?? 0) > 0) this.drainDeferredSoon(runId);
+    else void this.directAndContinue(runId, state);
   }
 
   // -------------------------------------------------------------------------
@@ -679,12 +926,17 @@ export class RunService {
   }
 
   private specForNode(state: RunState, node: FrontierNode): ProbeSpec {
+    const meta = node.meta ?? {};
     return {
       probeId: node.id,
-      goal: node.title,
+      // A director-dispatched probe carries its whole subtask; the intake's
+      // exploration probes carry only their title.
+      goal: typeof meta["goal"] === "string" ? meta["goal"] : node.title,
       probeClass: node.probe_class ?? "deferrable",
       anchorKnowledgeId: node.anchor?.knowledge_node_id ?? "",
       frontierNodeId: node.id,
+      ...(Array.isArray(meta["acceptance"]) ? { acceptanceIds: meta["acceptance"].filter((id): id is string => typeof id === "string") } : {}),
+      ...(meta["exploration"] === true ? { readOnly: true } : {}),
     };
   }
 
@@ -823,7 +1075,8 @@ export class RunService {
       const fresh = (await state.frontier.load()).nodes.find((n) => n.id === node.id);
       if (fresh) await this.dispatchScheduled(runId, state, this.specForNode(state, fresh));
     }
-    if (resumed > 0) await this.writeHandoff(runId);
+    if (resumed > 0) await this.directAndContinue(runId, state);
+    if (!state.stopRequested) await this.writeHandoff(runId);
     return resumed;
   }
 
@@ -840,7 +1093,8 @@ export class RunService {
       decided += 1;
       await this.dispatchScheduled(runId, state, this.specForNode(state, node));
     }
-    await this.writeHandoff(runId);
+    await this.directAndContinue(runId, state);
+    if (!state.stopRequested) await this.writeHandoff(runId);
     return decided;
   }
 
@@ -864,6 +1118,14 @@ export class RunService {
     await state.events.append("CONTROL_COMMAND", { command: "amend", revision: command.revision, by: sender });
     await state.events.append("STATE_UPDATED", { records_updated: untrustedIds, reason: "amendment untrusted-marking" });
     await state.events.append("CONTROL_RECEIPT", { command: "amend", revision: command.revision, status: "applied" });
+    // A director waiting on ask/blocked re-routes with the amendment in hand.
+    if (state.waitingFor) {
+      state.waitingFor = null;
+      state.directorFeedback = `The operator amended the run:\n"${amendmentText}"\nRe-evaluate the route with this in hand.`;
+    }
+    void this.directAndContinue(runId, state).catch((err) => {
+      void this.autonomy(`director loop failed after an amendment for ${runId}: ${err instanceof Error ? err.message : String(err)}`);
+    });
     return { amendmentId };
   }
 

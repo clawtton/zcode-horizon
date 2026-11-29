@@ -17,7 +17,7 @@ status reply any time, and a `final-report.md` answered only from audited eviden
   a vendored upstream subset serves as a byte-equal differential-test oracle
   (see [`NOTICE`](./NOTICE) and [`vendor/lh-harness/UPSTREAM.md`](./vendor/lh-harness/UPSTREAM.md)).
 - All gates except live mode run **offline on a mock adapter** — zero model spend.
-- Status: 210 unit/integration tests + 10 Playwright e2e, typecheck strict, all green.
+- Status: 223 unit/integration tests + 10 Playwright e2e, typecheck strict, all green.
 
 ---
 
@@ -34,7 +34,7 @@ npx tsx src/orchestrator/cli.ts start "Audit the flaky checkout flow and fix the
 
 # watch it work
 npx tsx src/orchestrator/cli.ts status <run_id>
-npx tsx src/orchestrator/cli.ts dry-run      # 22-section gate walkthrough, offline
+npx tsx src/orchestrator/cli.ts dry-run      # 23-section gate walkthrough, offline
 npx tsx src/orchestrator/cli.ts simulate --hours 10 --start "Mon 10:00 Asia/Singapore"
 ```
 
@@ -57,7 +57,8 @@ networking gotchas, the instruction template, and the two-side E2E verification)
 - **Verified live on 2026-11-29** (BigModel coding plan, GLM‑5.4 executor / GLM‑5.3 adjudicator, via the Rakazo bot): a run went chat → bot → harness → planner → executor → adjudicator → verdict → clean stop, with every model call priced in the ledger from the model that actually ran. The intake expansion ran tool-less in 55 s on the first try; with the premium lane on, GPT‑6.2 Sol at xhigh planned a run in 19 s for 420 input / 1,520 output tokens. Setup and the real CLI's behaviours are in [`docs/coding-plan-login.md`](./docs/coding-plan-login.md).
 - **Live, with known limits**: a headless GLM session always runs at the model's highest effort and can only run the first model listed for its provider (the harness pins the catalog and writes per-role copies); both "brain" roles (planner and adjudicator) can run on an OpenAI model, with the adjudicator verifying against a read-only capture of what the executor changed ([two-lane design](./docs/two-lane-design.md)); day-to-day usage, including how other Rakazo chats can use it, is in [`docs/daily-use.md`](./docs/daily-use.md); of three live audits one was clean, one was refused by the read-only guard (git touching its own index — now prevented) and one ended with an empty answer (now an error) — **not yet re-run**.
 - **Not implemented**: reaching the coding plan's ticketed off-peak ("idle") lane from the harness. Ordinary calls already bill at 50% off peak on that plan, which is what `offpeak_defer` uses.
-- **Partial**: async durable dispatch (intake probes dispatch async; stop fences in-flight rounds; full crash-recovery worker pending), startup resume.
+- **The Manage step (built 2026‑11‑29)**: the runtime used to propose only the intake's three exploration probes and never again, so no run could reach "done". After every settled round a **director** on the planner lane (OpenAI when configured) now routes the next step — one subtask, a question for you, done, or blocked — and a run ends by itself once every required acceptance item is completed by a clean audit, or on the contract's abandon criteria or the round budget. "Done" is decided from audited state, never from the director's word. Verified end to end offline; the first full live run is recorded in [`docs/daily-use.md`](./docs/daily-use.md).
+- **Partial**: crash recovery across a service restart (runs live in the serving process; `--resume`/startup resume), successor objectives after done.
 - The published case study was **manually orchestrated** (subagent tool, not the shipped runtime); see the paper's Errata.
 
 ## How a run works
@@ -112,7 +113,7 @@ Key invariants (each has a test):
 | Rakazo bridge | `rakazo-bot/` | Python stdlib client + TS client, approval policy, bot routine docs |
 | Learning | `src/learning/` | sim-store, dreamer compaction (audit reports only), playbooks (3 SUPPORTED promote / 2 REFUTED demote) |
 | Vendored oracle | `vendor/lh-harness/` | upstream subset @ `6340303`, byte-verified; `tests/parity/` asserts TS ≡ Python JSON |
-| Tests | `tests/` | 210 vitest + 10 Playwright e2e + parity + 12 guard mutation tests |
+| Tests | `tests/` | 223 vitest + 10 Playwright e2e + parity + 12 guard mutation tests |
 
 ## Configuration
 
@@ -162,8 +163,8 @@ the systemd credential store — **never in the repo**.
 Reproduce any time, offline:
 
 ```bash
-npm run typecheck && npm test        # gates 1–2 (210 tests, 0 skipped)
-npx tsx src/orchestrator/cli.ts dry-run                                # gate 4: 22 sections
+npm run typecheck && npm test        # gates 1–2 (223 tests, 0 skipped)
+npx tsx src/orchestrator/cli.ts dry-run                                # gate 4: 23 sections
 npx tsx src/orchestrator/cli.ts simulate --hours 10 --start "Mon 10:00 Asia/Singapore"
 npx tsx src/orchestrator/cli.ts simulate --hours 168 --fast            # gate 5b: weekly pacing + calendar drift
 npx playwright test             # e2e: signed API, python bridge client, CLI status contract

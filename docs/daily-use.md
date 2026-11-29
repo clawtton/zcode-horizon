@@ -9,11 +9,13 @@ it. Numbers below were measured live on 2026-11-29 unless marked otherwise.
 
 You give a **one-sentence objective** to the **Long Zcoder** bot in Rakazo. The
 harness turns it into a plan and a contract (GPT‑6.2 Sol), then runs a loop:
-a GLM executor does a piece of work in a workspace, an adjudicator (GPT‑6.2 Sol)
-checks the result against the contract and the workspace evidence, and only a
-clean check lets a piece count as done. It keeps going until the objective is
-met, you stop it, or its budget runs out. You can ask for status at any time and
-get a few plain lines back.
+a **director** (GPT‑6.2 Sol) decides the next step, a GLM executor does that
+piece of work in a workspace, an adjudicator (GPT‑6.2 Sol) checks the result
+against the contract and the workspace evidence, and only a clean check lets a
+piece count as done. The loop repeats until every required piece is done — the
+run then stops by itself — or until you stop it, its budget runs out, or it
+gives up by the contract's own abandon criteria. You can ask for status at any
+time and get a few plain lines back.
 
 ## Every day, in the Long Zcoder chat
 
@@ -34,13 +36,28 @@ Four lines: the subgoal, the last verdict, the budget, and what happens next.
 
 > amend r-… keep the existing column order and do not touch dates
 
-**Stop.** When you have what you need, or it is going the wrong way:
+**It finishes by itself.** Once every required acceptance item is confirmed by
+a clean audit, the run stops and writes its final report. Status then ends with
+`Run is stopped.` and the report's first line says `Reason: objective met …`.
+It also stops on its own when it keeps failing (the contract's abandon
+criteria) or when its round budget is used up — the report says which.
+
+**When it asks you something.** If the director needs a decision only you can
+make, the run waits. Status shows:
+
+```
+Waiting for you — the director asks: Which repository should the work anchor to?
+To answer: amend r-… <your answer>
+```
+
+Answer with `amend` and the run carries on with your answer in hand.
+
+**Stop.** When it is going the wrong way, or you have what you need early:
 
 > stop r-…
 
 This writes `runs/<run_id>/final-report.md` on the harness host, answered only
-from audited state. A run does not stop on its own just because it looks
-finished to you — check status and stop it.
+from audited state.
 
 **Read the result.** In the chat (status lines, the bot's summary) and on the
 harness host, in `~/Documents/zcode-horizon/runs/<run_id>/`: `workspace/` is
@@ -83,10 +100,13 @@ audit trail. Ask the bot for the paths; it cannot read the harness host itself.
 | Ack (run id) | under 10 s |
 | Planning (GPT‑6.2 Sol, xhigh) | 19 s — 420 input / 1,520 output tokens |
 | One executor probe (GLM‑5.4, max effort) | 1.5 – 9 min, 26 – 111 credits at peak rate (half off-peak) |
+| One director decision (GPT‑6.2 Sol) | not yet measured live |
 | One adjudication (GPT‑6.2 Sol) | not yet measured live |
 
 - A run stops spending at **5,000 peak-equivalent credits** (`budget_cap_pec`)
   unless you raise it. OpenAI calls are separate and not in that cap.
+- A run takes at most **20 director rounds** (`mea.max_director_rounds`); each is
+  one executor episode and one adjudication.
 - The GLM plan has a **5-hour allowance**; when it runs out, the run parks and
   resumes by itself when it resets. Status says when.
 - Calls are **half price outside Mon–Fri 14:00–18:00 Singapore time**; long
@@ -139,6 +159,9 @@ says exactly which lane is healthy. It runs at every service start.
 
 ## Known limits, stated plainly
 
+- The director loop was built on 2026‑11‑29 and verified end to end with
+  stand-in models; the first full live run through Rakazo is recorded below
+  once it has happened.
 - The adjudicator's verdict was reliable in one of three live audits before the
   latest fixes; those fixes are being confirmed in a live re-run.
 - A headless GLM session always runs at maximum effort: capable, slow, and

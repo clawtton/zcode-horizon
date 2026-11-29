@@ -50,6 +50,7 @@
     "executor_budget_s": 1800,
     "director_budget_s": 300,
     "adjudicator_budget_s": 300,
+    "max_director_rounds": 20,
     "max_rounds_per_subgoal": 25,
     "prompt_pack": {
       "role_verified_context_chars": 60000,
@@ -141,6 +142,7 @@
     "abandon.abandon_spend_fraction": "goal \u00a73.3 (default 0.4)",
     "mea.executor_budget_s": "paper \u00a73.1/App. A.1 via goal \u00a75 (1800s)",
     "mea.prompt_pack.auditor_evidence_chars": "harness: budget for the read-only workspace capture in the auditor prompt (src/adjudicator/evidence-packet.ts); 24000 fits a focused diff plus a few new files",
+    "mea.max_director_rounds": "harness: safety net for the Manage step (src/mea/director.ts); the contract's own abandon criteria and the budget cap stop a run sooner",
     "mea.director_budget_s": "paper \u00a73.1/App. A.1 via goal \u00a75 (300s)",
     "mea.adjudicator_budget_s": "paper \u00a73.1/App. A.1 via goal \u00a75 (300s)",
     "mea.max_rounds_per_subgoal": "paper N_max via goal \u00a75; upstream types.py DEFAULT_MAX_ROUNDS=25",

@@ -456,10 +456,15 @@ describe("the plan's ceiling, end to end (found live, 2026-11-29)", () => {
     expect(await service.reviveBudgetParked(handle.run_id)).toBe(3);
     events = readEvents(runDir);
     expect(events.filter((e) => e.type === "BUDGET_RESUMED").map((e) => e.payload["probe_id"]).sort()).toEqual(["p-1", "p-2", "p-3"]);
-    expect(events.filter((e) => e.type === "DISPATCH")).toHaveLength(4);
-    expect(events.filter((e) => e.type === "ADJUDICATED")).toHaveLength(3); // every revived probe ran its full round
-    expect(events.filter((e) => e.type === "EXECUTOR_REPORT" && e.payload["outcome"] !== "error:error")).toHaveLength(3);
-    await service.stop(handle.run_id, "test-sender");
+    expect(events.filter((e) => e.type === "BUDGET_RESUMED").length).toBe(3);
+    // …every revived probe ran its full round, and then the Manage step took over:
+    // the director scheduled the deliverable, its audit completed the acceptance
+    // item, and the run finished by itself.
+    const types = events.map((e) => e.type);
+    expect(types.indexOf("BUDGET_RESUMED")).toBeLessThan(types.lastIndexOf("DISPATCH"));
+    expect(events.filter((e) => e.type === "DIRECTOR_DECISION").map((e) => e.payload["route"])).toEqual(["cli", "done"]);
+    expect(events.find((e) => e.type === "RUN_STOPPED")?.payload["reason"]).toMatch(/^objective met/);
+    expect((await service.status(handle.run_id)).at(-1)).toMatch(/^Run is stopped\./);
   }, 30000);
 });
 
@@ -475,11 +480,14 @@ describe("live budget wiring (goal §6.3)", () => {
     await service.waitForExpansion(handle.run_id);
     const runDir = path.join(cfg.root, "runs", handle.run_id);
     const events = readEvents(runDir);
-    // 1 planner (intake expansion) + 3 executor + 3 auditor calls — the expansion is
-    // a live run's first model call and is accounted like any other (goal §6.1).
-    expect(events.filter((e) => e.type === "MODEL_CALL")).toHaveLength(7);
+    // 1 planner (intake expansion) + 3 exploration executors + 3 auditors, then the
+    // Manage step: 1 director call + the executor and auditor of the subtask it
+    // dispatched — 10 model calls, and the expansion is a live run's first one,
+    // accounted like any other (goal §6.1).
+    expect(events.filter((e) => e.type === "MODEL_CALL")).toHaveLength(10);
     const ledger = events.filter((e) => e.type === "BUDGET_LEDGER");
-    expect(ledger).toHaveLength(7);
+    expect(ledger).toHaveLength(10);
+    expect(ledger.map((e) => e.payload["probe_id"])).toContain("director-1");
     expect(ledger.every((e) => (e.payload["pec"] as number) > 0)).toBe(true);
     expect(new Set(ledger.map((e) => e.payload["role"]))).toEqual(new Set(["planner", "executor", "auditor"]));
     expect(ledger[0]!.payload["role"]).toBe("planner");
@@ -499,7 +507,7 @@ describe("live budget wiring (goal §6.3)", () => {
     expect(snapshot.runs[0]!.pec_spent).toBeGreaterThan(0);
 
     const persisted = fs.readFileSync(path.join(cfg.root, "autonomy/usage-ledger.jsonl"), "utf8").trim().split("\n");
-    expect(persisted).toHaveLength(7);
+    expect(persisted).toHaveLength(10);
 
     // Evidence names the adapter that actually ran — never a hard-coded runner.
     const evidence = readJson(path.join(runDir, "state/evidence/p-1/evidence.json")) as { runner: string };
@@ -508,7 +516,7 @@ describe("live budget wiring (goal §6.3)", () => {
     // The ledger is restored into a shared governor on the next start.
     const shared = new BudgetGovernor(cfg.horizon, cfg.rateCalendar, { capPec: 10_000 });
     new RunService(cfg, mockAdapters(), { runsRoot: path.join(cfg.root, "runs"), governor: shared }); // eslint-disable-line @typescript-eslint/no-unused-expressions
-    expect(shared.ledger.all().length).toBe(7);
+    expect(shared.ledger.all().length).toBe(10);
   }, 30000);
 
   it("an EXHAUSTED governor parks probes instead of spending, and status says so", async () => {
@@ -544,9 +552,9 @@ describe("live budget wiring (goal §6.3)", () => {
     const events = readEvents(path.join(cfg.root, "runs", handle.run_id));
     const calls = events.filter((e) => e.type === "MODEL_CALL");
     const ledger = events.filter((e) => e.type === "BUDGET_LEDGER");
-    expect(calls).toHaveLength(7);
-    expect(calls.filter((e) => e.payload["lane"] === "premium")).toHaveLength(3);
-    expect(ledger).toHaveLength(4); // planner + 3 executors; the 3 premium audits stay out of the PEC ledger
+    expect(calls).toHaveLength(10);
+    expect(calls.filter((e) => e.payload["lane"] === "premium")).toHaveLength(4); // 4 audits, all on the premium lane
+    expect(ledger).toHaveLength(6); // intake planner + 3 executors + the director + its subtask's executor; the 4 premium audits stay out
     expect(ledger.every((e) => e.payload["role"] !== "auditor")).toBe(true);
   }, 30000);
 });
@@ -621,8 +629,8 @@ describe("off-peak deferral in the dispatch path (goal §6.8)", () => {
     cfg.rateCalendar.peak_calendar.peak_windows = []; // never peak
     expect(await service.drainDeferred(handle.run_id)).toBe(3);
     const after = readEvents(runDir);
-    expect(after.filter((e) => e.type === "DISPATCH")).toHaveLength(3);
-    expect(after.filter((e) => e.type === "ADJUDICATED")).toHaveLength(3);
+    expect(after.filter((e) => e.type === "DISPATCH")).toHaveLength(4); // the 3 revived, then the director's subtask
+    expect(after.filter((e) => e.type === "ADJUDICATED")).toHaveLength(4);
     expect(service.deferredCount(handle.run_id)).toBe(0);
     const linesAfter = await service.status(handle.run_id);
     expect(linesAfter.every((l) => !/deferred to the next off-peak window/.test(l))).toBe(true);

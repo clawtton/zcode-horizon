@@ -47,8 +47,11 @@ export interface ProbeSpec {
   probeClass: "critical" | "cheap" | "standard" | "deferrable";
   anchorKnowledgeId: string;
   frontierNodeId?: string;
-  /** Acceptance ids the probe claims to satisfy (mapped by the director later). */
+  /** Acceptance ids the director assigned to this probe; only a clean audit of
+   * an executor claim on one of these can complete it (goal §1.3). */
   acceptanceIds?: string[];
+  /** The intake's exploration probes: inspect, change nothing. */
+  readOnly?: boolean;
 }
 
 export interface ProbeOutcome {
@@ -162,11 +165,28 @@ export async function dispatchProbe(ctx: RunCtx, spec: ProbeSpec): Promise<Probe
         { title: "Goal", body: frame("GOAL", spec.goal) },
         { title: "Contract", body: frame("CONTRACT", contractSummary(ctx)) },
         { title: "Task state", body: frame("TASKSTATE", clipMiddle(taskStateSummary(ctx), 2000)) },
+        ...(spec.acceptanceIds && spec.acceptanceIds.length > 0
+          ? [
+              {
+                title: "Assigned acceptance items",
+                body: frame(
+                  "HORIZON",
+                  [
+                    `This subtask is assigned acceptance item(s): ${spec.acceptanceIds.join(", ")}.`,
+                    "For each one you satisfy, add a claim to your horizon-report named exactly like the item: \"A1: <what proves it>\".",
+                    "Only an independent clean audit of a claim completes the item; a claim by itself is not progress.",
+                  ].join("\n"),
+                ),
+              },
+            ]
+          : []),
         {
           title: "Deliverables",
           body: [
             ...(guardEnabled(cfg.horizon, "injection_framing") ? [injectionFramingPreamble("HORIZON")] : []),
-            "You are a fresh executor session. Mutate the workspace to produce the deliverable.",
+            spec.readOnly
+              ? "You are a fresh executor session in a READ-ONLY exploration round: inspect the workspace and report what you find. Create, modify or delete nothing — the work itself is scheduled later by the director. Report outcome \"result\"."
+              : "You are a fresh executor session. Mutate the workspace to produce the deliverable.",
             "End your reply with a fenced ```horizon-report JSON block:",
             '{"outcome": "result|artifact|dead_end", "summary": "...", "artifacts": ["relative paths written"], "claims": ["A1: ..."], "evidence": ["commands/results"], "anchors": ["knowledge node id"]}',
             "Exactly one outcome. A claim of completion is not progress; only an audit can confirm (goal §1.3).",

@@ -11,8 +11,16 @@ async function makeService(steps: MockStep[] = [], overrides: { secondarySteps?:
   const { cfg } = await makeSandboxRoot();
   const primary = new MockAdapter({ model: "glm-5.4-mock", steps });
   const secondary = new MockAdapter({ model: "glm-5.3-mock", steps: overrides.secondarySteps ?? steps });
-  const service = new RunService(cfg, { primary, secondary }, { runsRoot: path.join(cfg.root, "runs") });
+  // The director only asks here, so the run stays exactly where the intake
+  // left it — this file tests that phase. The loop itself: tests/manage-loop.test.ts.
+  const planner = new MockAdapter({ model: "glm-5.4-mock", steps: [{ role: "director", repeat: true, output: waitingDirector() }] });
+  const service = new RunService(cfg, { primary, secondary, planner }, { runsRoot: path.join(cfg.root, "runs") });
   return { cfg, service };
+}
+
+/** A director answer that routes `ask`: the run waits for a human. */
+export function waitingDirector(question = "Which repository should the work anchor to?"): string {
+  return `Current task state: nothing audited yet beyond the exploration.\nDependency assessment: the target state needs a decision first.\nNext: ask\nQuestion: ${question}`;
 }
 
 describe("MEA round over a live run (goal §2, §5)", () => {

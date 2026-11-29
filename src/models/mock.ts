@@ -93,11 +93,14 @@ function executorReport(prompt: string, env: EpisodeEnv): string {
   // Write the artifact synchronously; the mock *is* the executor.
   fs.mkdirSync(path.join(env.cwd, "artifacts"), { recursive: true });
   fs.writeFileSync(path.join(env.cwd, artifactRel), artifact);
+  // A director-assigned subtask claims exactly the acceptance items it was
+  // given, the way a real executor is told to — so an audit can complete them.
+  const assigned = /assigned acceptance item\(s\): ([A-Za-z0-9_, -]+)\./.exec(prompt)?.[1]?.split(",").map((id) => id.trim()).filter(Boolean) ?? [];
   const report = {
     outcome: "artifact",
     summary: `Executed probe ${probe}: ${goal}`,
     artifacts: [artifactRel],
-    claims: [],
+    claims: assigned.map((id) => `${id}: produced by the mock executor for probe ${probe}`),
     evidence: [`wrote ${artifactRel}`],
     anchors: [fields["anchor"] ?? ""],
   };
@@ -138,15 +141,20 @@ function auditorReport(prompt: string, env: EpisodeEnv): string {
   return lines.join("\n") + "\n";
 }
 
+/** The Manage step's protocol (src/mea/director.ts), mirrored for offline runs:
+ * done when every required acceptance item is completed by an audit, else one
+ * cli subtask for the items still pending, else blocked when there is nothing
+ * that an audit could ever complete. */
 function directorDecision(prompt: string): string {
-  return JSON.stringify({
-    action: "execute",
-    subtask: {
-      immediate_goal: /^GOAL: (.*)$/m.exec(prompt)?.[1] ?? "explore",
-      probe_class: "deferrable",
-      runner: "bash",
-    },
-  });
+  const items = [...prompt.matchAll(/^- (A\d+)( \(non-blocking\))?: (\w+)\s*$/gm)].map((m) => ({ id: m[1]!, optional: Boolean(m[2]), status: m[3]! }));
+  const required = items.filter((i) => !i.optional);
+  const pending = required.filter((i) => i.status !== "completed");
+  const state = `Current task state: Completed ${required.length - pending.length} of ${required.length} required acceptance item(s). Incomplete: ${pending.map((i) => i.id).join(", ") || "none"}. Blockers/Risks: none known. Untrusted: executor claims not yet audited.`;
+  const dependencies = "Dependency assessment: Target state is the contract's done definition. Satisfied prerequisites are the completed items above; unsatisfied ones are the pending items. Routing rationale: file and code work belongs to the cli executor.";
+  if (required.length === 0) return `${state}\n${dependencies}\nNext: blocked\nThe contract has no required acceptance item, so no audit can ever complete the objective.`;
+  if (pending.length === 0) return `${state}\n${dependencies}\nNext: done\nEvery required acceptance item is completed by a clean audit.`;
+  const ids = pending.map((i) => i.id);
+  return `${state}\n${dependencies}\nNext: cli\nTask: Complete acceptance item(s) ${ids.join(", ")}: ${ids.length === 1 ? "produce the state the item requires" : "produce the states the items require"} and report the evidence.\nAcceptance criteria: ${ids.join(", ")}\nBoundaries: nothing outside the contract.`;
 }
 
 export class MockAdapter implements AgentAdapter {

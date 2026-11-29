@@ -108,7 +108,10 @@ export async function dryRun(): Promise<number> {
   section("3 ambiguities turned into read-only exploration probes");
   const frontier: FrontierGraph | null = await readFrontierFile(runDir);
   const probes = (frontier?.nodes ?? []).filter((n) => n.kind === "probe");
-  expect("three probe nodes on the frontier", probes.length === 3);
+  const exploration = probes.filter((p) => p.meta?.["exploration"] === true);
+  const directed = probes.filter((p) => p.meta?.["director_round"] !== undefined);
+  expect("three exploration probes on the frontier", exploration.length === 3);
+  expect("the director added a subtask of its own", directed.length >= 1);
   for (const p of probes) {
     expect(`probe ${p.id} anchored to a knowledge node`, Boolean(p.anchor?.knowledge_node_id));
     line(`${p.id}: ${p.title}`);
@@ -118,7 +121,10 @@ export async function dryRun(): Promise<number> {
   section("task state and both graphs built");
   const taskState: TaskState = await loadTaskStateFile(path.join(runDir, "state/task-state.json"));
   const knowledge = JSON.parse(await fsp.readFile(path.join(runDir, "state/graph/knowledge.json"), "utf8")) as { nodes: unknown[]; edges: unknown[] };
-  expect("task state has pending requirements", taskState.records.filter((r) => r.kind === "requirement" && r.status === "pending").length >= 1);
+  expect(
+    "every acceptance requirement completed by a clean audit",
+    contract.acceptance.every((a) => !a.blocking || taskState.records.some((r) => r.acceptance_id === a.id && r.status === "completed")),
+  );
   expect("knowledge graph has the source node", knowledge.nodes.length >= 1);
   expect("frontier graph has subgoal + probes", (frontier?.nodes ?? []).length >= 4);
   line(`task state records: ${taskState.records.length}; knowledge nodes: ${knowledge.nodes.length}; frontier nodes: ${frontier?.nodes.length ?? 0}`);
@@ -132,6 +138,16 @@ export async function dryRun(): Promise<number> {
   expect("audit reports archived", events1.some((e) => e.type === "AUDIT_REPORT"));
   expect("state updated from audit findings", events1.some((e) => e.type === "STATE_UPDATED"));
   line(`verdicts: ${adjudicated.map((a) => `${a.payload["probe_id"]}=${a.payload["verdict"]}`).join(", ")}`);
+
+  // -- 4b. The Manage step closed the loop -----------------------------------
+  section("the Manage step: the director scheduled the work and stopped the run when it was done");
+  const decisions = events1.filter((e) => e.type === "DIRECTOR_DECISION");
+  expect("director routed a cli subtask", decisions.some((e) => e.payload["route"] === "cli"));
+  const cli = decisions.find((e) => e.payload["route"] === "cli");
+  const directedProbe = String(cli?.payload["probe_id"] ?? "");
+  expect("the director's subtask ran a full audited round", adjudicated.some((a) => a.payload["probe_id"] === directedProbe));
+  expect("run stopped itself: objective met", events1.some((e) => e.type === "RUN_STOPPED" && String(e.payload["reason"]).startsWith("objective met")));
+  expect("final report written from audited state", fs.existsSync(path.join(runDir, "final-report.md")));
 
   // -- 5. Executor completion claim rejected by the audit --------------------
   section("an executor claim of completion rejected by the audit");

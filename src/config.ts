@@ -56,6 +56,10 @@ const HorizonConfigFile = z.object({
     executor_budget_s: z.number(),
     director_budget_s: z.number(),
     adjudicator_budget_s: z.number(),
+    /** Safety net for the Manage step (src/mea/director.ts): the most director
+     * rounds one run may take. Each director-dispatched round is an executor
+     * episode and an adjudication. */
+    max_director_rounds: z.number().int().min(1).default(20),
     max_rounds_per_subgoal: z.number(),
     prompt_pack: z.object({
       role_verified_context_chars: z.number(),

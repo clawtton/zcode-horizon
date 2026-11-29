@@ -57,7 +57,7 @@ describe("event log", () => {
   });
 
   it("declares all 59 event names (56 from the goal + 3 live budget/off-peak trail kinds)", () => {
-    expect(EVENT_NAMES.length).toBe(60);
+    expect(EVENT_NAMES.length).toBe(61);
     for (const name of ["BUDGET_LEDGER", "BUDGET_EXHAUSTED", "OFFPEAK_PROMOTED"]) {
       expect(EVENT_NAMES).toContain(name);
     }

@@ -207,8 +207,14 @@ describe("gate 6: guard-disable tests", () => {
         steps: [{ role: "auditor", repeat: true, output: "Status: complete\nIntegrity: clean\nContract audit: aligned\n\nAudit facts: verified.\n" }],
       });
     // Enabled (probe carries no acceptanceIds): the claim cannot complete A1.
+    // The director only asks here, so no probe is ever given an acceptance id.
     const { cfg } = await makeSandboxRoot();
-    const service = new RunService(cfg, { primary: claiming(), secondary: cleanAuditor() }, { runsRoot: path.join(cfg.root, "runs") });
+    const asking = () =>
+      new MockAdapter({
+        model: "glm-5.4-mock",
+        steps: [{ role: "director", repeat: true, output: "Current task state: none.\nDependency assessment: none.\nNext: ask\nQuestion: Continue?" }],
+      });
+    const service = new RunService(cfg, { primary: claiming(), secondary: cleanAuditor(), planner: asking() }, { runsRoot: path.join(cfg.root, "runs") });
     const handle = service.createRun({ text: "Claim completion without mapping.", chat_id: "c", sender_id: "test-sender" });
     await service.waitForExpansion(handle.run_id);
     const taskState = JSON.parse(fs.readFileSync(path.join(cfg.root, "runs", handle.run_id, "state/task-state.json"), "utf8")) as {
@@ -219,7 +225,7 @@ describe("gate 6: guard-disable tests", () => {
     }
     // Disabled: the unmapped claim completes the record — the failure mode.
     const disabled = { ...cfg, horizon: { ...cfg.horizon, test_only: { disabled_guards: ["executor_claim"] } } };
-    const service2 = new RunService(disabled, { primary: claiming(), secondary: cleanAuditor() }, { runsRoot: path.join(cfg.root, "runs") });
+    const service2 = new RunService(disabled, { primary: claiming(), secondary: cleanAuditor(), planner: asking() }, { runsRoot: path.join(cfg.root, "runs") });
     const handle2 = service2.createRun({ text: "Claim completion with the guard off.", chat_id: "c", sender_id: "test-sender" });
     await service2.waitForExpansion(handle2.run_id);
     const taskState2 = JSON.parse(fs.readFileSync(path.join(cfg.root, "runs", handle2.run_id, "state/task-state.json"), "utf8")) as {

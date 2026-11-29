@@ -69,8 +69,8 @@ mkdir -p secrets && node -e "
 #   "allowed_senders": ["long-zcoder-bot", "josh"]
 
 # verify the install (offline, zero model spend — everything runs on the mock adapter)
-npm run typecheck && npm test                                    # 210 tests + 10 playwright e2e*
-npx tsx src/orchestrator/cli.ts dry-run                          # gate 4: 22 sections
+npm run typecheck && npm test                                    # 223 tests + 10 playwright e2e*
+npx tsx src/orchestrator/cli.ts dry-run                          # gate 4: 23 sections
 npx tsx src/orchestrator/cli.ts simulate --hours 10 --start "Mon 10:00 Asia/Singapore"
 npx playwright test                                              # *e2e suite
 ```
@@ -200,6 +200,18 @@ npx tsx src/orchestrator/cli.ts serve --port 8790 --host 0.0.0.0
 | `GET /budget` | signed | peak/off-peak + next boundary |
 | `GET /bridge/client.py` | **unsigned** | bootstrap the bridge script (never the secret) |
 
+**How a run ends, and how to answer one.** After every settled round the director
+(`HORIZON-ROLE role=director`, planner lane, tool-less) routes one step, recorded as
+`DIRECTOR_DECISION`: `cli` (it proposes a subtask as a new probe with the acceptance ids
+it must satisfy), `ask`, `blocked`, or `done`. A run stops **by itself** when every
+required acceptance item is completed by a clean audit (reason `objective met …`), on the
+contract's abandon criteria, or when `mea.max_director_rounds` is used up. The director's
+`done` is refused while any item is unmet and the refusal is fed back to it. When it routes
+`ask` or `blocked`, status shows `Waiting for you — the director asks: …` and the run waits;
+answer with `POST /runs/:id/amend` and the director re-routes with the answer in hand.
+Exploration rounds (the intake's three probes) are read-only and never count toward yield.
+Every director answer is kept at `state/reports/director.round-<n>.md`.
+
 **Signing** (HMAC-SHA256 over exactly this, hex digest):
 
 ```
@@ -215,7 +227,7 @@ Clock skew tolerance: 60s. Non-allowlisted senders are rejected, never executed.
 ```bash
 npx tsx src/orchestrator/cli.ts start "<one-sentence objective>"   # run id in <10s
 npx tsx src/orchestrator/cli.ts status <run_id>
-npx tsx src/orchestrator/cli.ts dry-run                            # 22-section gate, offline
+npx tsx src/orchestrator/cli.ts dry-run                            # 23-section gate, offline
 npx tsx src/orchestrator/cli.ts simulate --hours 10 --start "Mon 10:00 Asia/Singapore"
 npx tsx src/orchestrator/cli.ts serve --port 8790 --host 0.0.0.0
 ```

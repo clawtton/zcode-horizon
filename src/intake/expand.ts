@@ -106,7 +106,17 @@ export function normalizeExpansion(input: unknown): { value: unknown; notes: str
     });
   }
 
+  // Acceptance ids are the harness's to assign: an executor's claim and the
+  // record it completes are matched on the id, and the claim grammar is `A<n>:`.
+  // A planner's own ids ("AC-1", "file-content") could never be claimed.
   const contract = out["contract"];
+  if (isRecord(contract) && Array.isArray(contract["acceptance"])) {
+    const original = contract["acceptance"] as unknown[];
+    const acceptance = original.map((item, i) => (isRecord(item) ? { ...item, id: `A${i + 1}` } : item));
+    const renamed = original.filter((item, i) => !isRecord(item) || item["id"] !== `A${i + 1}`).length;
+    if (renamed > 0) notes.push(`contract.acceptance ids renumbered A1..A${acceptance.length} (${renamed} planner id(s) replaced; each item's source wording is unchanged)`);
+    out["contract"] = { ...contract, acceptance };
+  }
   if (isRecord(contract) && isRecord(contract["abandon_criteria"])) {
     const criteria = { ...contract["abandon_criteria"] };
     if (typeof criteria["signals_unreachable"] !== "boolean") {

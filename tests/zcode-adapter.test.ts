@@ -115,6 +115,8 @@ describe("failure classification (goal §8; port of provider_errors.py)", () => 
     expect(routingFor(failure)).toBe("exhausted");
     // Beijing wall-clock time in the message, as an instant.
     expect(failure.reset_at).toBe("2026-11-29T10:22:56.000Z");
+    // The status line quotes the provider's sentence, not the middle of a JavaScript dump.
+    expect(failure.message).toBe("[1308][已达到 5 小时的使用上限。您的限额将在 2026-11-29 18:22:56 重置。]");
     // A true rate limit still retries, and carries no reset.
     const burst = classifyProviderFailure({ status: "error", error: "429 too many requests", actions_log: "" })!;
     expect(burst.kind).toBe("rate_limit");

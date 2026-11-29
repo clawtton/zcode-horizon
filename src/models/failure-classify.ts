@@ -90,10 +90,13 @@ export function classifyProviderFailure(candidate: FailureCandidate): ProviderFa
   }
   for (const { kind, pattern } of CLASSIFIERS) {
     if (pattern.test(combined)) {
+      // The plan's ceiling arrives inside a JavaScript dump of the response; quote
+      // the provider's own bracketed sentence when there is one.
+      const ceiling = kind === "quota" ? /\[1308\]\[[^\]\n]{1,300}\]/.exec(candidate.error ?? "")?.[0] : undefined;
       return {
         kind,
         abort_reason: `provider_${kind}`,
-        message: firstLine(combined),
+        message: ceiling ?? firstLine(combined),
         ...(kind === "quota" && quotaResetAt(candidate.error ?? "") ? { reset_at: quotaResetAt(candidate.error ?? "")! } : {}),
       };
     }
